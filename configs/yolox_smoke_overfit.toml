@@ -1,0 +1,60 @@
+# Smoke test: overfit a tiny YOLOX on 256 images of val2017 and evaluate on the
+# same images. The resulting AP says nothing about generalisation.
+#
+# Expects data/coco/annotations/instances_val2017.json and data/coco/val2017/.
+# To recreate the subset file:
+#   python -m libretensor make-subset --ann data/coco/annotations/instances_val2017.json \
+#       --count 256 --seed 0 --out configs/subsets/val2017_seed0_n256.json
+
+[data]
+train_ann = "data/coco/annotations/instances_val2017.json"
+train_images = "data/coco/val2017"
+train_subset = "configs/subsets/val2017_seed0_n256.json"
+val_ann = "data/coco/annotations/instances_val2017.json"    # deliberately the training images
+val_images = "data/coco/val2017"
+val_subset = "configs/subsets/val2017_seed0_n256.json"
+input_size = [320, 320]
+workers = 4
+
+[model]
+family = "yolox"
+
+[model.params]
+depth_factor = 0.33
+width_factor = 0.25
+box_loss = "iou"
+l1_from_start = true           # there is no final phase that would switch it on
+mosaic = false                 # augmentation is letterbox + horizontal flip only
+mixup = false
+color_jitter = false
+flip_prob = 0.5
+final_epochs = 0               # no phase switch
+
+[optim]
+optimizer = "sgd"
+lr = 0.01                      # 4x the rule 0.01 * batch_size / 64, which is too slow for 256 images
+batch_size = 16
+momentum = 0.9
+nesterov = false
+weight_decay = 5e-4
+epochs = 300
+warmup_epochs = 3
+schedule = "cosine"
+min_lr_ratio = 0.05
+final_constant_epochs = 0
+grad_clip = 0.0
+amp = false
+ema = true
+ema_decay = 0.9998
+
+[eval]
+score_thr = 0.001
+nms_iou = 0.65
+max_det = 100
+
+[runtime]
+seed = 0
+device = "cuda"
+log_interval = 10
+eval_interval = 20
+output_dir = "runs/yolox_smoke_overfit"
