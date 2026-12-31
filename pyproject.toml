@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "libretensor"
 dynamic = ["version"]
 description = "Object detection in PyTorch."
+readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 authors = [{ name = "The LibreTensor Authors" }]
