@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]   # SPDX license strings need setuptools 77
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "libretensor"
+dynamic = ["version"]
+description = "Object detection in PyTorch."
+requires-python = ">=3.11"
+license = "Apache-2.0"
+authors = [{ name = "The LibreTensor Authors" }]
+keywords = ["object detection", "computer vision", "pytorch", "yolox", "rtmdet"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Image Recognition",
+]
+dependencies = [
+    "torch>=2.5",
+    "numpy>=1.26",
+    "pillow>=10.1",
+    "pycocotools>=2.0.8",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+onnx = ["onnx", "onnxruntime"]
+
+[project.urls]
+Repository = "https://github.com/LibreTensor/libretensor"
+Issues = "https://github.com/LibreTensor/libretensor/issues"
+
+[project.scripts]
+libretensor = "libretensor.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "libretensor.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
