@@ -1,0 +1,58 @@
+# Smoke test: overfit a tiny RTMDet on 256 images of val2017 and evaluate on the
+# same images. The resulting AP says nothing about generalisation.
+#
+# Expects data/coco/annotations/instances_val2017.json and data/coco/val2017/.
+# To recreate the subset file:
+#   python -m libretensor make-subset --ann data/coco/annotations/instances_val2017.json \
+#       --count 256 --seed 0 --out configs/subsets/val2017_seed0_n256.json
+
+[data]
+train_ann = "data/coco/annotations/instances_val2017.json"
+train_images = "data/coco/val2017"
+train_subset = "configs/subsets/val2017_seed0_n256.json"
+val_ann = "data/coco/annotations/instances_val2017.json"    # deliberately the training images
+val_images = "data/coco/val2017"
+val_subset = "configs/subsets/val2017_seed0_n256.json"
+input_size = [320, 320]
+workers = 4
+
+[model]
+family = "rtmdet"
+
+[model.params]
+depth_factor = 0.167
+width_factor = 0.25
+mosaic = false                 # augmentation is letterbox + horizontal flip only
+mixup = false
+color_jitter = false
+flip_prob = 0.5
+final_epochs = 0               # no phase switch
+
+[optim]
+optimizer = "adamw"
+lr = 0.001                     # 4x the rule 0.004 * batch_size / 256
+batch_size = 16
+momentum = 0.9                 # AdamW beta1
+weight_decay = 0.05
+epochs = 300
+warmup_epochs = 3
+schedule = "cosine"            # plain cosine: no flat part
+min_lr_ratio = 0.05
+flat_epochs = 0
+final_constant_epochs = 0
+grad_clip = 0.0
+amp = false
+ema = true
+ema_decay = 0.9998
+
+[eval]
+score_thr = 0.001
+nms_iou = 0.65
+max_det = 300
+
+[runtime]
+seed = 0
+device = "cuda"
+log_interval = 10
+eval_interval = 20
+output_dir = "runs/rtmdet_smoke_overfit"
