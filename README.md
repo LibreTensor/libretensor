@@ -3,14 +3,14 @@
 Object detection in PyTorch: training, evaluation, inference and ONNX export
 behind one small command-line tool. Apache-2.0, no pretrained weights required.
 
-**Status: early alpha.** Two detectors are implemented. Config keys and the
+**Status: early alpha.** Three detectors are implemented. Config keys and the
 checkpoint format may still change.
 
 | Model | Paper | Status |
 |---|---|---|
 | YOLOX | [arXiv 2107.08430](https://arxiv.org/abs/2107.08430) | implemented |
 | RTMDet | [arXiv 2212.07784](https://arxiv.org/abs/2212.07784) | implemented (boxes only) |
-| RT-DETRv2 | [arXiv 2407.17140](https://arxiv.org/abs/2407.17140) | planned |
+| RT-DETRv2 | [arXiv 2407.17140](https://arxiv.org/abs/2407.17140) | implemented (S variant) |
 
 ## Install
 
@@ -43,13 +43,13 @@ python -m libretensor export-onnx --checkpoint runs/yolox_smoke_overfit/best.pt 
     --out model.onnx
 ```
 
-Replace `yolox` with `rtmdet` for the other model. The configs use
+Replace `yolox` with `rtmdet` or `rtdetrv2` for the other models. The configs use
 `device = "cuda"`; add `--device cpu` to run without a GPU (slow). Training
 prints its progress to stderr and writes `log.jsonl` to the run directory.
 
-`configs/yolox_s_coco.toml` and `configs/rtmdet_tiny_coco.toml` are full-COCO
-recipes that follow the papers where the papers are specific. They have not
-been trained yet.
+`configs/yolox_s_coco.toml`, `configs/rtmdet_tiny_coco.toml` and
+`configs/rtdetrv2_s_coco.toml` are full-COCO recipes that follow the papers
+where the papers are specific. They have not been trained yet.
 
 ## Your own data
 
@@ -61,19 +61,24 @@ the list in `configs/subsets/` was made with it.
 
 ## What to expect
 
-Both models train from random initialisation, and the evidence so far is thin:
+All models train from random initialisation, and the evidence so far is thin:
 
-- The smoke configs overfit their 256 training images (AP above 0.7 on those
-  images after 300 epochs). That shows the pipeline works and nothing more.
+- The three smoke configs overfit their 256 training images (AP above 0.7 on
+  those images after 300 epochs). That shows the pipeline works and nothing
+  more.
 - A 40-epoch run on 4,000 COCO training images reached AP 0.06 (YOLOX-S) and
   0.05 (RTMDet-Tiny) on 500 validation images.
+- For RT-DETRv2 the smoke config is the only run on COCO images so far; there
+  is no measurement on images it was not trained on.
 
 Nobody has reproduced the accuracy reported in the papers with this code, so
 do not assume it. There are no benchmark numbers and no released weights.
 
 Known gaps: single GPU only, no resume, fixed input size during training.
-The ONNX export is experimental: it contains the network without box decoding
-and NMS.
+The ONNX export is experimental: for YOLOX and RTMDet it contains the network
+without box decoding and NMS; for RT-DETRv2, which needs no NMS, it contains
+class logits and boxes in input pixels. The order of its queries carries no
+meaning, so the parity check of `export-onnx` first matches them by value.
 
 ## Tests
 
