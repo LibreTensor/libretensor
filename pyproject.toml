@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 authors = [{ name = "The LibreTensor Authors" }]
-keywords = ["object detection", "computer vision", "pytorch", "yolox", "rtmdet"]
+keywords = ["object detection", "computer vision", "pytorch", "yolox", "rtmdet", "rt-detrv2"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
