@@ -234,6 +234,43 @@ def test_forward_check_leaves_the_model_unchanged():
     assert all(torch.equal(v, before[k]) for k, v in model.state_dict().items())
 
 
+def test_forward_check_runs_the_training_forward_on_a_copy():
+    from toy_family import EVENTS, ToyModel
+
+    model = ToyModel(num_classes=2, num_boxes=4, width=8)
+    before = _clone(model.state_dict())
+    EVENTS.clear()
+    trainer._check_forward(model, (32, 64), takes_targets=True)
+    assert EVENTS == [("model_targets", [1])]
+    assert all(m.training for m in model.modules())
+    assert all(torch.equal(v, before[k]) for k, v in model.state_dict().items())
+
+
+def test_model_receives_the_targets_in_training_only(toy_config_file, coco_dirs):
+    from toy_family import EVENTS
+
+    cfg = load_config(toy_config_file)
+    EVENTS.clear()
+    train(cfg)
+    assert not [e for e in EVENTS if e[0] == "model_targets"]
+
+    EVENTS.clear()
+    train(_with(cfg, model={"params": {**cfg.model.params, "takes_targets": True}}), overwrite=True)
+    calls = [e[1] for e in EVENTS if e[0] == "model_targets"]
+    assert len(calls) == 1 + 9 and calls[0] == [1]  # the forward check, then one call per training step
+
+
+def test_failing_training_forward_touches_nothing(toy_config_file, coco_dirs):
+    run = coco_dirs["root"] / "run"
+    run.mkdir()
+    (run / "last.pt").write_text("old")
+    cfg = load_config(toy_config_file)
+    broken = _with(cfg, model={"params": {**cfg.model.params, "takes_targets": True, "fail_on_targets": True}})
+    with pytest.raises(RuntimeError, match="training forward failed"):
+        train(broken, overwrite=True)
+    assert (run / "last.pt").read_text() == "old"
+
+
 def test_failed_setup_leaves_no_run_directory(toy_config_file, coco_dirs):
     with pytest.raises(KeyError):
         train(_with(load_config(toy_config_file), model={"family": "no_such_family"}))

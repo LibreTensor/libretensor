@@ -38,7 +38,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--out", help="write the JSON here instead of printing it")
     p.add_argument("--device", default="cpu")
     p.add_argument("--score-thr", type=float, help="minimum score (default 0.25)")
-    p.add_argument("--nms-iou", type=float, help="IoU above which NMS removes a box (default 0.45)")
+    p.add_argument("--nms-iou", type=float,
+                   help="IoU above which NMS removes a box (default 0.45); no effect for models without NMS")
     p.add_argument("--max-det", type=int, help="maximum detections per image (default 100)")
 
     p = sub.add_parser("export-onnx", help="export raw model outputs to ONNX and check parity")
@@ -127,9 +128,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         report = export_onnx(args.checkpoint, args.out)
         print(json.dumps(report, indent=2))
         if not report["max_abs_diff"] <= args.tolerance:  # also true for NaN
+            hint = ""
+            if "reordered_rows" in report:
+                hint = (
+                    "\nThis model selects its best candidates: a near-tie at the limit of that selection can make the "
+                    "two runtimes pick different ones, which fails this check as well."
+                )
             print(
                 f"error: ONNX parity check failed: max_abs_diff {report['max_abs_diff']:g} exceeds the tolerance "
-                f"{args.tolerance:g}; do not use {report['path']}",
+                f"{args.tolerance:g}; do not use {report['path']}{hint}",
                 file=sys.stderr,
             )
             return 1

@@ -21,17 +21,23 @@ EVENTS: list[tuple] = []  # hook calls recorded for assertions
 class ToyModel(nn.Module):
     """``images [B, 3, H, W]`` -> ``raw [B, K, 5 + C]``: xyxy in input pixels, objectness logit, class logits."""
 
-    def __init__(self, num_classes: int, num_boxes: int, width: int) -> None:
+    def __init__(self, num_classes: int, num_boxes: int, width: int, fail_on_targets: bool = False) -> None:
         super().__init__()
         self.num_boxes, self.num_classes = num_boxes, num_classes
+        self.fail_on_targets = fail_on_targets
         self.features = nn.Sequential(
             nn.Conv2d(3, width, 3, stride=2, padding=1), nn.BatchNorm2d(width), nn.ReLU(),
             nn.Conv2d(width, width, 3, stride=2, padding=1), nn.BatchNorm2d(width), nn.ReLU(),
         )
         self.head = nn.Linear(width, num_boxes * (5 + num_classes))
 
-    def forward(self, images: Tensor) -> Tensor:
+    def forward(self, images: Tensor, targets: list[dict] | None = None) -> Tensor:
         b, _, h, w = images.shape
+        if targets is not None:
+            assert self.training and len(targets) == b
+            EVENTS.append(("model_targets", [int(t["boxes"].shape[0]) for t in targets]))
+            if self.fail_on_targets:
+                raise RuntimeError("training forward failed")
         if h % 32 or w % 32:
             raise ValueError(f"input size {(h, w)} is not a multiple of 32")
         out = self.head(self.features(images).mean(dim=(2, 3))).view(b, self.num_boxes, 5 + self.num_classes)
@@ -113,8 +119,12 @@ def toy_train_transform(data_cfg) -> Compose:
 @register("toy")
 def build_toy(model_cfg: dict, num_classes: int) -> Family:
     return Family(
-        model=ToyModel(num_classes, model_cfg.get("num_boxes", 4), model_cfg.get("width", 8)),
+        model=ToyModel(
+            num_classes, model_cfg.get("num_boxes", 4), model_cfg.get("width", 8),
+            model_cfg.get("fail_on_targets", False),
+        ),
         criterion=ToyCriterion(model_cfg.get("nan_loss", False), tuple(model_cfg.get("inf_grad_steps", ()))),
         postprocess=toy_postprocess,
         train_transform=toy_train_transform if model_cfg.get("custom_transform", False) else None,
+        model_takes_targets=model_cfg.get("takes_targets", False),
     )

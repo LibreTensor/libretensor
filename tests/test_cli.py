@@ -8,7 +8,7 @@ import pytest
 import torch
 from PIL import Image
 
-from libretensor import inference
+from libretensor import export, inference
 from libretensor.cli import main
 from libretensor.config import load_config
 from libretensor.inference import Predictor
@@ -122,6 +122,33 @@ def test_exported_onnx_model_matches_pytorch(checkpoint, tmp_path, capsys):
     report = json.loads(capsys.readouterr().out)
     assert out.exists() and report["input_shape"] == [1, 3, 64, 64]
     assert report["output_shapes"] == [[1, 4, 8]] and report["max_abs_diff"] < 1e-3
+    assert "reordered_rows" not in report  # only for families that align their outputs
+
+
+@pytest.mark.parametrize("error, code", [(0.0, 0), (0.5, 1)])
+def test_export_compares_the_aligned_outputs(checkpoint, tmp_path, monkeypatch, capsys, error, code):
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    real_load = export.load_checkpoint
+    calls = []
+
+    def align(reference, other):
+        calls.append((reference, other))
+        return [reference[0] + error], 3
+
+    def load(*args):
+        family, class_map, ckpt = real_load(*args)
+        family.align_raw = align
+        return family, class_map, ckpt
+
+    monkeypatch.setattr(export, "load_checkpoint", load)
+    assert main(["export-onnx", "--checkpoint", str(checkpoint), "--out", str(tmp_path / "toy.onnx")]) == code
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    assert report["reordered_rows"] == 3 and report["max_abs_diff"] == pytest.approx(error, abs=1e-5)
+    assert ("near-tie" in captured.err) == bool(code)
+    [(reference, other)] = calls
+    assert [t.shape for t in reference] == [t.shape for t in other] == [(1, 4, 8)]
 
 
 @pytest.mark.parametrize(

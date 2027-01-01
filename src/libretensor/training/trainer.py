@@ -161,11 +161,21 @@ _SUBSET_COPIES = {"train": "subset_train.json", "val": "subset_val.json"}
 
 
 @torch.no_grad()
-def _check_forward(model: nn.Module, input_size: tuple[int, int]) -> None:
-    """Let ``model`` reject an unsupported ``input_size``; eval mode keeps its buffers unchanged."""
+def _check_forward(model: nn.Module, input_size: tuple[int, int], takes_targets: bool = False) -> None:
+    """Let ``model`` reject an unsupported ``input_size``; eval mode keeps its buffers unchanged.
+
+    A model that takes the targets also runs its training forward once, on a copy
+    (the call would update normalisation statistics), with one box in the centre.
+    """
+    images = torch.zeros(1, 3, *input_size)
     model.eval()
-    model(torch.zeros(1, 3, *input_size))
+    model(images)
     model.train()
+    if takes_targets:
+        height, width = input_size
+        box = torch.tensor([[width / 4, height / 4, 3 * width / 4, 3 * height / 4]])
+        target = {"boxes": box, "labels": torch.zeros(1, dtype=torch.int64)}
+        copy.deepcopy(model)(images, [target])
 
 
 def _check_output_dir(out_dir: Path) -> None:
@@ -224,7 +234,7 @@ def train(cfg: Config, overwrite: bool = False, progress: Callable[[str], None] 
             data.val_ann, data.val_images, class_map, data.val_subset, default_eval_transform(data)
         )
 
-    _check_forward(family.model, data.input_size)  # before anything is deleted or created
+    _check_forward(family.model, data.input_size, family.model_takes_targets)  # before anything is deleted or created
     model, criterion = family.model.to(device), family.criterion.to(device)
     optimizer = build_optimizer(model, optim)
     ema = ModelEMA(model, optim.ema_decay) if optim.ema else None
@@ -318,7 +328,8 @@ def train(cfg: Config, overwrite: bool = False, progress: Callable[[str], None] 
                 targets = targets_to_device(targets, device)
 
                 with torch.amp.autocast(device.type, enabled=use_amp):
-                    losses = criterion(model(images), targets)
+                    raw = model(images, targets) if family.model_takes_targets else model(images)
+                    losses = criterion(raw, targets)
                 loss = losses["loss"]
                 if not torch.isfinite(loss):
                     values = {k: float(v.detach()) for k, v in losses.items()}

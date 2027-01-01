@@ -16,15 +16,19 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from torch import nn
+from torch import Tensor, nn
 
 
 @dataclass
 class Family:
     """The parts of a detector that training, evaluation and inference use.
 
-    - ``model(images [B, 3, H, W]) -> raw``: family-specific raw outputs, the
-      same structure in ``train()`` and ``eval()`` mode.
+    - ``model(images [B, 3, H, W]) -> raw``: family-specific raw outputs. The
+      structure in ``eval()`` mode is what ``postprocess`` and the ONNX export
+      consume; in ``train()`` mode a family may return additional entries for
+      its criterion. With ``model_takes_targets`` the training loop calls
+      ``model(images, targets)`` instead; evaluation, inference and export
+      always call ``model(images)``.
     - ``criterion(raw, targets) -> dict[str, Tensor]``: the scalar ``"loss"`` to
       back-propagate plus named, detached components. ``targets`` is the list of
       the batch's target dicts on the model's device. The trainer calls the
@@ -35,12 +39,20 @@ class Family:
       int64}``, sorted by descending score, ``K <= max_det``.
     - ``train_transform``: factory ``(data_cfg: DataConfig) -> transform`` (see
       :mod:`libretensor.data.transforms`), or ``None`` for the default pipeline.
+    - ``align_raw(reference, other) -> (aligned, moved)``: for raw outputs whose
+      entries have no meaningful order. Both arguments are the flattened raw
+      outputs of two runtimes for the same images. Returns ``other`` with its
+      entries in the order of ``reference`` and the number of entries that
+      changed place; it may permute entries but never change a value. The ONNX
+      export calls it before comparing. ``None``: compare as they are.
     """
 
     model: nn.Module
     criterion: nn.Module
     postprocess: Callable[..., list[dict[str, Any]]]
     train_transform: Callable[..., Any] | None = None
+    model_takes_targets: bool = False
+    align_raw: Callable[[list[Tensor], list[Tensor]], tuple[list[Tensor], int]] | None = None
 
 
 Builder = Callable[[dict[str, Any], int], Family]

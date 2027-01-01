@@ -1,4 +1,4 @@
-"""ONNX export of the raw model outputs; decoding and NMS are not part of the graph."""
+"""ONNX export of the raw outputs of a model in evaluation mode; ``postprocess`` is not part of the graph."""
 
 from __future__ import annotations
 
@@ -36,7 +36,9 @@ def export_onnx(checkpoint_path: str | Path, out_path: str | Path) -> dict[str, 
     """Export with batch size 1 and compare onnxruntime against PyTorch on one random input.
 
     Returns ``{"path", "input_shape", "output_shapes", "max_abs_diff"}``; judging
-    the difference is left to the caller. Needs the ``onnx`` extra.
+    the difference is left to the caller. For a family with ``align_raw`` the
+    outputs are aligned first and ``"reordered_rows"`` holds the number of
+    entries that changed place. Needs the ``onnx`` extra.
     """
     import onnx  # noqa: F401  (torch.onnx.export needs it)
     import onnxruntime
@@ -54,14 +56,16 @@ def export_onnx(checkpoint_path: str | Path, out_path: str | Path) -> dict[str, 
         opset_version=17, dynamo=False,
     )
     session = onnxruntime.InferenceSession(str(out_path), providers=["CPUExecutionProvider"])
-    actual = session.run(None, {"images": example.numpy()})
-    differences = [
-        (torch.from_numpy(a).double() - e.double()).abs().flatten() for a, e in zip(actual, expected, strict=True)
-    ]
+    actual = [torch.from_numpy(a) for a in session.run(None, {"images": example.numpy()})]
+    alignment = {}
+    if family.align_raw is not None:
+        actual, alignment["reordered_rows"] = family.align_raw(list(expected), actual)
+    differences = [(a.double() - e.double()).abs().flatten() for a, e in zip(actual, expected, strict=True)]
     max_abs_diff = float(torch.cat(differences).max())  # torch's max propagates NaN, Python's does not
     return {
         "path": str(out_path),
         "input_shape": list(example.shape),
         "output_shapes": [list(e.shape) for e in expected],
         "max_abs_diff": max_abs_diff,
+        **alignment,
     }
