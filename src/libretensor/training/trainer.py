@@ -53,6 +53,7 @@ def lr_at_step(
     schedule: str = "cosine",
     final_constant_steps: int = 0,
     flat_steps: int = 0,
+    warmup_shape: str = "linear",
 ) -> float:
     """Learning rate used for optimizer step ``step`` (0-based).
 
@@ -61,8 +62,11 @@ def lr_at_step(
     ``base_lr * min_lr_ratio`` at the last step. With ``final_constant_steps`` the
     cosine ends that many steps before the end of the run and the lr stays at the
     minimum. ``schedule="constant"`` keeps ``base_lr`` after the warm-up.
+    ``warmup_shape="quadratic"`` makes the warm-up ``base_lr * ((step + 1) / warmup_steps) ** 2``.
     """
     if step < warmup_steps:
+        if warmup_shape == "quadratic":
+            return base_lr * ((step + 1) / warmup_steps) ** 2
         return base_lr * (step + 1) / warmup_steps
     if schedule == "constant":
         return base_lr
@@ -220,10 +224,16 @@ def _restore_rng(state: dict[str, Any], loader_generator: torch.Generator, devic
 
 
 def _config_differences(stored: dict[str, Any], current: dict[str, Any]) -> list[str]:
-    """Settings in which a resumed run may not differ from the run it continues."""
+    """Settings in which a resumed run may not differ from the run it continues.
+
+    A key that the stored config lacks counts as its default, so that a run started before
+    the key existed can be continued. This does not cover the keys inside ``model.params``,
+    whose defaults only the family knows: a key added there is reported as a difference.
+    """
+    defaults = Config().to_dict()
     lines = []
     for section in sorted(set(stored) | set(current)):
-        old, new = stored.get(section, {}), current.get(section, {})
+        old, new = {**defaults.get(section, {}), **stored.get(section, {})}, current.get(section, {})
         for key in sorted(set(old) | set(new)):
             if key in _FREE_ON_RESUME.get(section, ()) or old.get(key) == new.get(key):
                 continue
@@ -351,6 +361,7 @@ def train(
     train_transform = (family.train_transform or default_train_transform)(data)
     train_set.transform = train_transform
     _notify(train_transform, "bind", train_set)
+    batch_transform = family.train_batch_transform
 
     val_set = None
     if data.val_ann and data.val_images and cfg.runtime.eval_interval > 0:
@@ -389,6 +400,8 @@ def train(
     if data.workers > 0:
         ensure_open_file_headroom()
     loader_generator = torch.Generator().manual_seed(cfg.runtime.seed)
+    # The workers start anew in every epoch and so see the phase that on_epoch_start gave the transform:
+    # persistent workers must stay off.
     loader = DataLoader(
         train_set,
         batch_size=optim.batch_size,
@@ -536,13 +549,16 @@ def train(
         for epoch in range(start_epoch, optim.epochs):
             _notify(criterion, "on_epoch_start", epoch, optim.epochs)
             _notify(train_transform, "on_epoch_start", epoch, optim.epochs)
+            _notify(batch_transform, "on_epoch_start", epoch, optim.epochs)
             model.train()
             criterion.train()
             tick, images_seen = time.time(), 0
             for images, targets in loader:
+                if batch_transform is not None:
+                    images, targets = batch_transform(images, targets)
                 lr = lr_at_step(
                     step, optim.lr, total_steps, warmup_steps, optim.min_lr_ratio, optim.schedule,
-                    final_constant_steps, flat_steps,
+                    final_constant_steps, flat_steps, optim.warmup_shape,
                 )
                 for group in optimizer.param_groups:
                     group["lr"] = lr

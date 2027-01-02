@@ -114,6 +114,23 @@ class RecordingTransform:
         return image, target
 
 
+class RecordingBatchTransform:
+    """Batch transform that records its calls; with ``noise`` it also draws a number and changes the batch."""
+
+    def __init__(self, noise: bool) -> None:
+        self.noise = noise
+
+    def on_epoch_start(self, epoch: int, total_epochs: int) -> None:
+        EVENTS.append(("batch_epoch", epoch, total_epochs))
+
+    def __call__(self, images: Tensor, targets: list[dict]) -> tuple[Tensor, list[dict]]:
+        EVENTS.append(("batch", tuple(images.shape), str(images.device), [int(t["boxes"].shape[0]) for t in targets]))
+        if not self.noise:
+            return images, targets
+        images = images + 0.5 * float(torch.rand(()))
+        return images, [{**t, "boxes": t["boxes"][:1], "labels": t["labels"][:1]} for t in targets]
+
+
 def toy_train_transform(data_cfg) -> Compose:
     return Compose([RecordingTransform(), Letterbox(data_cfg.input_size), ToTensor(data_cfg.mean, data_cfg.std)])
 
@@ -129,4 +146,7 @@ def build_toy(model_cfg: dict, num_classes: int) -> Family:
         postprocess=toy_postprocess,
         train_transform=toy_train_transform if model_cfg.get("custom_transform", False) else None,
         model_takes_targets=model_cfg.get("takes_targets", False),
+        train_batch_transform=(
+            RecordingBatchTransform(model_cfg["batch_transform"] == "noise") if "batch_transform" in model_cfg else None
+        ),
     )

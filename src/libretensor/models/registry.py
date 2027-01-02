@@ -45,6 +45,17 @@ class Family:
       entries in the order of ``reference`` and the number of entries that
       changed place; it may permute entries but never change a value. The ONNX
       export calls it before comparing. ``None``: compare as they are.
+    - ``train_batch_transform(images, targets) -> (images, targets)``: called by
+      the trainer in the main process on every collated training batch, before
+      anything else is done with it: normalised images ``[B, 3, H, W]`` and the
+      targets with boxes in the input frame, on the CPU. It keeps the batch size,
+      the image shape and every target entry but ``boxes`` and ``labels``, keeps
+      the boxes valid, and returns a batch that it does not change as the same
+      objects. Its random numbers come from the global ``torch`` generator only,
+      and it draws none when it leaves the batch unchanged by configuration or
+      phase. The optional hook ``on_epoch_start(epoch, total_epochs)`` is called
+      like that of the train transform. Never called in evaluation, inference,
+      export or the forward check. ``None``: no such step.
     """
 
     model: nn.Module
@@ -53,6 +64,7 @@ class Family:
     train_transform: Callable[..., Any] | None = None
     model_takes_targets: bool = False
     align_raw: Callable[[list[Tensor], list[Tensor]], tuple[list[Tensor], int]] | None = None
+    train_batch_transform: Callable[..., Any] | None = None
 
 
 Builder = Callable[[dict[str, Any], int], Family]

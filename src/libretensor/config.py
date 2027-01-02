@@ -45,6 +45,7 @@ class OptimConfig:
     nesterov: bool = False
     warmup_steps: int = 0  # set at most one of warmup_steps / warmup_epochs
     warmup_epochs: float = 0.0
+    warmup_shape: str = "linear"  # "linear" | "quadratic": how the lr rises during the warm-up
     schedule: str = "cosine"    # "cosine" | "constant" (after warm-up)
     min_lr_ratio: float = 0.05  # final lr = lr * min_lr_ratio
     flat_epochs: int = 0        # lr stays at its peak until this epoch, then the cosine starts
@@ -204,6 +205,7 @@ _CHECKS: dict[str, dict[str, _Check]] = {
         "nesterov": _bool,
         "warmup_steps": _int(0),
         "warmup_epochs": _NON_NEGATIVE,
+        "warmup_shape": _choice("linear", "quadratic"),
         "schedule": _choice("cosine", "constant"),
         "min_lr_ratio": _FRACTION,
         "flat_epochs": _int(0),

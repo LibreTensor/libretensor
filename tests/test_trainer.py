@@ -275,3 +275,52 @@ def test_failed_setup_leaves_no_run_directory(toy_config_file, coco_dirs):
     with pytest.raises(KeyError):
         train(_with(load_config(toy_config_file), model={"family": "no_such_family"}))
     assert not (coco_dirs["root"] / "run").exists()
+
+
+def _state(run_dir):
+    return read_checkpoint(run_dir / "last.pt")["model_state"]
+
+
+def test_batch_transform_sees_every_training_batch_first(toy_config_file, coco_dirs):
+    """Before the step hook of the criterion and before the model; once per training step and nowhere else."""
+    from toy_family import EVENTS
+
+    cfg = load_config(toy_config_file)
+    params = {**cfg.model.params, "takes_targets": True, "batch_transform": "noise"}
+    EVENTS.clear()
+    train(_with(cfg, model={"params": params}))
+    assert [e for e in EVENTS if e[0] == "batch_epoch"] == [("batch_epoch", epoch, 3) for epoch in range(3)]
+    batches = [e for e in EVENTS if e[0] == "batch"]
+    assert len(batches) == 9  # not in the forward check and not in the three evaluations
+    assert all(shape == (2, 3, 64, 64) and device == "cpu" for _, shape, device, _ in batches)
+    assert any(count > 1 for *_, counts in batches for count in counts)
+
+    order = ("batch_epoch", "transform_epoch", "batch", "criterion_step", "model_targets")
+    kinds = [e[0] for e in EVENTS if e[0] in order]
+    assert kinds[0] == "model_targets"  # the forward check
+    epoch = ["transform_epoch", "batch_epoch", *["batch", "criterion_step", "model_targets"] * 3]
+    assert kinds[1:] == epoch * 3
+    # The model gets what the transform returned: at most one box per image.
+    seen = [e[1] for e in EVENTS if e[0] == "model_targets"][1:]
+    assert seen == [[min(count, 1) for count in counts] for *_, counts in batches]
+
+
+def test_batch_transform_changes_the_run_only_if_it_changes_the_batch(toy_config_file, coco_dirs):
+    cfg = load_config(toy_config_file)
+    root = coco_dirs["root"]
+    for name, extra in (("none", {}), ("same", {"batch_transform": "record"}), ("noise", {"batch_transform": "noise"})):
+        train(_with(cfg, model={"params": {**cfg.model.params, **extra}}, runtime={"output_dir": str(root / name)}))
+    none, same, noise = (_state(root / name) for name in ("none", "same", "noise"))
+    assert all(torch.equal(same[key], value) for key, value in none.items())
+    assert any(not torch.equal(noise[key], value) for key, value in none.items())
+    records = [json.loads(line) for line in (root / "same" / "log.jsonl").read_text().splitlines()]
+    reference = [json.loads(line) for line in (root / "none" / "log.jsonl").read_text().splitlines()]
+    assert [r.get("loss") for r in records] == [r.get("loss") for r in reference]
+
+
+def test_families_without_a_batch_transform():
+    from libretensor.models.registry import Family, build
+
+    assert Family(model=None, criterion=None, postprocess=None).train_batch_transform is None
+    for name in ("toy", "yolox", "rtmdet"):
+        assert build(name, {}, 3).train_batch_transform is None

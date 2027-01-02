@@ -12,16 +12,14 @@ import numpy as np
 import pytest
 import torch
 
+from helpers import Interrupted
+from helpers import interrupt as _interrupt
 from libretensor.cli import main
 from libretensor.config import Config, load_config
 from libretensor.data.coco import make_subset, write_subset
 from libretensor.training import trainer
 from libretensor.training.checkpoint import read_checkpoint
 from libretensor.training.trainer import ResumeError, train
-
-
-class Interrupted(Exception):
-    pass
 
 
 def _with(cfg: Config, **sections) -> Config:
@@ -31,42 +29,6 @@ def _with(cfg: Config, **sections) -> Config:
 def _config(toy_config_file, out_dir, **sections) -> Config:
     runtime = {"output_dir": str(out_dir), **sections.pop("runtime", {})}
     return _with(load_config(toy_config_file), runtime=runtime, **sections)
-
-
-def _interrupt(monkeypatch, *, at_step=None, at_evaluation=None, at_second_save_of_epoch=None):
-    """Make the next run fail before iteration ``at_step``, in its ``at_evaluation``-th evaluation, or when it
-    writes ``last.pt`` after the evaluation of epoch ``at_second_save_of_epoch``."""
-    real_build, real_evaluate, evaluations = trainer.build, trainer.evaluate, []
-    real_save = trainer.save_checkpoint
-
-    def save(path, **kwargs):
-        if path.name == "last.pt" and kwargs["epoch"] == at_second_save_of_epoch and kwargs["train_state"]["evaluated"]:
-            raise Interrupted
-        real_save(path, **kwargs)
-
-    monkeypatch.setattr(trainer, "save_checkpoint", save)
-
-    def build(*args):
-        family = real_build(*args)
-        original = getattr(family.criterion, "on_step", None)
-
-        def on_step(step, total_steps):
-            if step == at_step:
-                raise Interrupted
-            if original is not None:
-                original(step, total_steps)
-
-        family.criterion.on_step = on_step
-        return family
-
-    def evaluate(*args, **kwargs):
-        evaluations.append(None)
-        if len(evaluations) == at_evaluation:
-            raise Interrupted
-        return real_evaluate(*args, **kwargs)
-
-    monkeypatch.setattr(trainer, "build", build)
-    monkeypatch.setattr(trainer, "evaluate", evaluate)
 
 
 def _records(out_dir):
@@ -184,6 +146,71 @@ def test_resume_refuses_another_config_and_touches_nothing(toy_config_file, coco
     with pytest.raises(ResumeError, match=message):
         train(_config(toy_config_file, out_dir, **change), resume=True)
     assert {path.name: path.read_bytes() for path in out_dir.iterdir()} == before
+
+
+def _without_stored_key(out_dir, section, key):
+    """Rewrite ``last.pt`` as a run would have written it before the key existed."""
+    checkpoint = read_checkpoint(out_dir / "last.pt")
+    assert key in checkpoint["meta"]["config"][section]
+    del checkpoint["meta"]["config"][section][key]
+    torch.save(checkpoint, out_dir / "last.pt")
+
+
+def test_resume_reads_a_key_that_the_run_did_not_have_as_its_default(toy_config_file, coco_dirs, monkeypatch):
+    reference_dir, out_dir = coco_dirs["root"] / "reference", coco_dirs["root"] / "resumed"
+    train(_config(toy_config_file, reference_dir))
+    _interrupted_run(toy_config_file, out_dir, monkeypatch)
+    _without_stored_key(out_dir, "optim", "warmup_shape")
+    before = _files(out_dir)
+    # The default is what the run trained with; another value is another config.
+    with pytest.raises(ResumeError, match=r"optim\.warmup_shape: run 'linear', config 'quadratic'"):
+        train(_config(toy_config_file, out_dir, optim={"warmup_shape": "quadratic"}), resume=True)
+    assert _files(out_dir) == before
+    summary = train(_config(toy_config_file, out_dir), resume=True)
+    assert summary["start_epoch"] == 1 and summary["steps"] == 9
+    _assert_same_run(out_dir, reference_dir)
+
+
+def test_config_comparison_of_a_resumed_run():
+    current = Config().to_dict()
+    assert trainer._config_differences(current, current) == []
+    older = {section: dict(values) for section, values in current.items()}
+    del older["optim"]["warmup_shape"], older["optim"]["flat_epochs"], older["eval"]
+    assert trainer._config_differences(older, current) == []
+    changed = {**current, "optim": {**current["optim"], "warmup_shape": "quadratic", "flat_epochs": 2}}
+    assert trainer._config_differences(older, changed) == [
+        "  optim.flat_epochs: run 0, config 2", "  optim.warmup_shape: run 'linear', config 'quadratic'"]
+    # A stored value still counts, and so does a key that the stored config has and this one lacks.
+    assert trainer._config_differences(changed, current) == [
+        "  optim.flat_epochs: run 2, config 0", "  optim.warmup_shape: run 'quadratic', config 'linear'"]
+    unknown = {**current, "optim": {**current["optim"], "gone": 1}}
+    assert trainer._config_differences(unknown, current) == ["  optim.gone: run 1, config None"]
+    free = {**current, "data": {**current["data"], "workers": 9}, "runtime": {**current["runtime"], "device": "x"}}
+    assert trainer._config_differences(current, free) == []
+
+
+@pytest.mark.parametrize("workers", [0, 2])
+@pytest.mark.parametrize("at_step", [3, 4, 8])
+def test_resumed_run_with_a_batch_transform_equals_the_uninterrupted_one(
+    toy_config_file, coco_dirs, monkeypatch, workers, at_step
+):
+    """The transform draws from the global generator in every step, and the model sees what it returns."""
+    reference_dir, out_dir = coco_dirs["root"] / "reference", coco_dirs["root"] / "resumed"
+    base = load_config(toy_config_file)
+    model = {"params": {**base.model.params, "batch_transform": "noise", "takes_targets": True}}
+    plain = train(_config(toy_config_file, coco_dirs["root"] / "plain", data={"workers": workers}))
+    reference = train(_config(toy_config_file, reference_dir, data={"workers": workers}, model=model))
+    assert reference["final_loss"] != plain["final_loss"]  # the transform does change the run
+    cfg = _config(toy_config_file, out_dir, data={"workers": workers}, model=model)
+    with monkeypatch.context() as patch:
+        _interrupt(patch, at_step=at_step)
+        with pytest.raises(Interrupted):
+            train(cfg)
+    summary = train(cfg, resume=True)
+    assert summary["start_epoch"] == at_step // 3
+    for key in ("steps", "final_loss", "metrics", "best_ap"):
+        assert summary[key] == reference[key], key
+    _assert_same_run(out_dir, reference_dir)
 
 
 def test_resume_refuses_what_it_cannot_continue(toy_config_file, coco_dirs, monkeypatch):

@@ -6,6 +6,7 @@ import dataclasses
 import json
 import math
 import re
+from pathlib import Path
 
 import pytest
 import torch
@@ -66,6 +67,7 @@ INVALID_VALUES = {
     "optim.momentum": [-0.1, 1.0, "0.9"], "optim.weight_decay": [-1e-4, "0"],
     "optim.nesterov": ["false", 0, 1], "optim.amp": ["false", 1], "optim.ema": ["true", 0],
     "optim.warmup_steps": [-1, 2.5, True], "optim.warmup_epochs": [-3, "1"],
+    "optim.warmup_shape": ["cubic", "Linear", 2, True],
     "optim.min_lr_ratio": [-0.1, 1.1], "optim.flat_epochs": [-1, 1.5, True], "optim.final_constant_epochs": [-1, 1.5, True],
     "optim.epochs": [0, 2.5, -1, True, "3"], "optim.batch_size": [0, 2.0, True],
     "optim.grad_clip": [-1, float("nan")], "optim.ema_decay": [1.5, 1.0, -0.1],
@@ -189,6 +191,103 @@ def test_lr_schedule_without_flat_part(tail, flat):
     kw = dict(base_lr=peak, total_steps=1000, warmup_steps=warmup, min_lr_ratio=0.05, final_constant_steps=tail)
     for step in (0, 1, 24, 49, 50, 51, 200, 475, 500, 700, 899, 900, 901, 998, 999):
         assert lr_at_step(step, **kw, flat_steps=flat) == pytest.approx(expected(step), abs=1e-12), step
+
+
+def test_lr_schedule_quadratic_warmup():
+    kw = dict(base_lr=1.0, total_steps=21, warmup_steps=4, min_lr_ratio=0.1)
+    assert [lr_at_step(s, **kw, warmup_shape="quadratic") for s in range(4)] == [0.0625, 0.25, 0.5625, 1.0]
+    assert [lr_at_step(s, **kw, warmup_shape="linear") for s in range(4)] == [0.25, 0.5, 0.75, 1.0]
+    # Only the warm-up differs, with every schedule.
+    for extra in ({}, {"schedule": "constant"}, {"final_constant_steps": 6}, {"flat_steps": 10}):
+        for step in range(4, 21):
+            assert lr_at_step(step, **kw, **extra, warmup_shape="quadratic") == lr_at_step(step, **kw, **extra)
+        assert lr_at_step(1, **kw, **extra, warmup_shape="quadratic") == 0.25
+    assert lr_at_step(0, 0.2, 10, 0, 0.5, warmup_shape="quadratic") == pytest.approx(0.2)  # no warm-up
+    # The last warm-up step runs at the full rate, and the rate is the square of the linear fraction.
+    assert lr_at_step(1999, 4e-4, 10**5, 2000, 0.5, warmup_shape="quadratic") == 4e-4
+    assert lr_at_step(999, 4e-4, 10**5, 2000, 0.5, warmup_shape="quadratic") == pytest.approx(1e-4, rel=1e-12)
+    cfg = config_from_dict({"optim": {"warmup_shape": "quadratic", "schedule": "constant", "warmup_epochs": 1.5}})
+    assert cfg.optim.warmup_shape == "quadratic" and Config().optim.warmup_shape == "linear"
+
+
+def test_lr_schedule_quadratic_warmup_flat_part_cosine_and_tail_together():
+    """1000 steps: 100 of warm-up, the peak until step 400, half a cosine to half of it at step 900, then constant."""
+    kw = dict(base_lr=0.004, total_steps=1000, warmup_steps=100, min_lr_ratio=0.5, final_constant_steps=100,
+              flat_steps=400, warmup_shape="quadratic")
+
+    def expected(step):
+        if step < 100:
+            return 0.004 * ((step + 1) / 100) ** 2
+        if step < 400:
+            return 0.004
+        if step >= 900:
+            return 0.002
+        return 0.002 + 0.001 * (1 + math.cos(math.pi * (step - 400) / 500))
+
+    for step in range(1000):
+        assert lr_at_step(step, **kw) == pytest.approx(expected(step), rel=1e-12), step
+    values = {step: lr_at_step(step, **kw) for step in (0, 49, 99, 100, 399, 400, 525, 650, 775, 899, 900, 999)}
+    assert values == pytest.approx({
+        0: 4e-7, 49: 0.001, 99: 0.004, 100: 0.004, 399: 0.004, 400: 0.004, 525: 0.003707107, 650: 0.003,
+        775: 0.002292893, 899: 0.00200001974, 900: 0.002, 999: 0.002,
+    }, rel=1e-6)
+    assert values[99] == values[400] == 0.004 and values[900] == values[999] == 0.002
+
+
+def _lr_before_the_warmup_shape(step, base_lr, total_steps, warmup_steps, min_lr_ratio, schedule, tail, flat):
+    """The schedule as it was before ``optim.warmup_shape`` existed, operation for operation."""
+    if step < warmup_steps:
+        return base_lr * (step + 1) / warmup_steps
+    if schedule == "constant":
+        return base_lr
+    cosine_end = total_steps - tail if tail > 0 else total_steps - 1
+    if tail > 0 and step >= cosine_end:
+        return base_lr * min_lr_ratio
+    cosine_start = max(warmup_steps, flat)
+    if step < cosine_start:
+        return base_lr
+    span = max(cosine_end - cosine_start, 1)
+    progress = min((step - cosine_start) / span, 1.0)
+    min_lr = base_lr * min_lr_ratio
+    return min_lr + 0.5 * (base_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
+
+
+CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
+LINEAR_CONFIGS = sorted(
+    path.name for path in CONFIG_DIR.glob("*.toml") if load_config(path).optim.warmup_shape == "linear"
+)
+
+
+def test_configs_of_the_families_without_a_quadratic_warmup():
+    families = {name.split("_")[0] for name in LINEAR_CONFIGS}
+    assert families == {"yolox", "rtmdet", "rtdetrv2", "dfine"} and len(LINEAR_CONFIGS) == 23
+    assert all("warmup_shape" not in (CONFIG_DIR / name).read_text() for name in LINEAR_CONFIGS)
+
+
+@pytest.mark.parametrize("name", LINEAR_CONFIGS)
+def test_learning_rates_of_the_linear_configs_are_bit_for_bit_what_they_were(name):
+    """Every warm-up step and every 61st step after it, on COCO train2017 or on the subset of the smoke runs."""
+    cfg = load_config(CONFIG_DIR / name)
+    optim = cfg.optim
+    steps_per_epoch = (256 if cfg.data.train_subset else 118_287) // optim.batch_size
+    total = steps_per_epoch * optim.epochs
+    warmup = min(optim.warmup_steps or round(optim.warmup_epochs * steps_per_epoch), total)
+    tail, flat = min(optim.final_constant_epochs * steps_per_epoch, total), optim.flat_epochs * steps_per_epoch
+    assert warmup > 0
+    steps = [*range(warmup + 2), *range(warmup + 2, total, 61), total - 1]
+    for step in steps:
+        before = _lr_before_the_warmup_shape(
+            step, optim.lr, total, warmup, optim.min_lr_ratio, optim.schedule, tail, flat)
+        now = lr_at_step(
+            step, optim.lr, total, warmup, optim.min_lr_ratio, optim.schedule, tail, flat, optim.warmup_shape)
+        assert now == before and math.copysign(1.0, now) == 1.0, step
+
+
+def test_linear_warmup_keeps_its_order_of_operations():
+    """The rate times ``step + 1``, then divided: dividing first would change the last bit of a third of the values."""
+    values = [lr_at_step(step, 1e-4, 10**5, 2000, 0.05) for step in range(2000)]
+    assert values == [1e-4 * (step + 1) / 2000 for step in range(2000)]
+    assert sum(value != 1e-4 * ((step + 1) / 2000) for step, value in enumerate(values)) == 666
 
 
 def test_flat_and_constant_epochs_may_fill_the_run():
