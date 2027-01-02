@@ -52,6 +52,7 @@ class ToyCriterion(nn.Module):
         self.nan_loss = nan_loss
         self.inf_grad_steps = inf_grad_steps  # finite loss, but infinite gradients at these steps
         self.step = -1
+        self.register_buffer("calls", torch.zeros((), dtype=torch.int64))  # state that a resumed run must restore
 
     def on_epoch_start(self, epoch: int, total_epochs: int) -> None:
         EVENTS.append(("criterion_epoch", epoch, total_epochs))
@@ -61,6 +62,7 @@ class ToyCriterion(nn.Module):
         self.step = step
 
     def forward(self, raw: Tensor, targets: list[dict]) -> dict[str, Tensor]:
+        self.calls += 1
         if self.step in self.inf_grad_steps:
             raw.register_hook(lambda grad: torch.full_like(grad, float("inf")))
         box_loss = raw.sum() * 0.0

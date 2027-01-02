@@ -27,12 +27,15 @@ def save_checkpoint(
     step: int,
     epoch: int,
     meta: dict[str, Any],
+    train_state: dict[str, Any] | None = None,
 ) -> None:
     """Write a checkpoint atomically (temporary file + rename).
 
     ``epoch`` is the number of completed epochs, ``step`` the number of
     training iterations, including those whose update the gradient scaler
-    skipped. ``meta`` must contain only plain Python values.
+    skipped. ``meta`` must contain only plain Python values. ``train_state`` is
+    what a run needs, beyond the weights and the optimizer, to continue from this
+    checkpoint; tensors and plain Python values only.
     """
     checkpoint = {
         "format_version": FORMAT_VERSION,
@@ -45,6 +48,7 @@ def save_checkpoint(
         "step": int(step),
         "epoch": int(epoch),
         "meta": meta,
+        "train_state": train_state,
     }
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)

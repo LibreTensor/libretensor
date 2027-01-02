@@ -26,6 +26,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--device", help="override runtime.device, e.g. cuda or cpu")
     p.add_argument("--out", help="override runtime.output_dir")
     p.add_argument("--overwrite", action="store_true", help="delete an earlier run found in the output directory")
+    p.add_argument("--resume", action="store_true",
+                   help="continue the interrupted run in the output directory from its last completed epoch")
 
     p = sub.add_parser("eval", help="COCO bbox evaluation of a checkpoint on the config's validation data")
     p.add_argument("--checkpoint", required=True)
@@ -72,14 +74,22 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     elif args.command == "train":
         from libretensor.config import load_config
-        from libretensor.training.trainer import train
+        from libretensor.training.trainer import ResumeError, train
 
         cfg = load_config(args.config)
         overrides = {k: v for k, v in (("device", args.device), ("output_dir", args.out)) if v}
         cfg = dataclasses.replace(cfg, runtime=dataclasses.replace(cfg.runtime, **overrides))
+        if args.resume and args.overwrite:
+            raise SystemExit("error: --resume and --overwrite exclude each other")
+        expected = (FileExistsError, FileNotFoundError, ResumeError) if args.resume else (FileExistsError,)
         try:
-            summary = train(cfg, overwrite=args.overwrite, progress=lambda line: print(line, file=sys.stderr, flush=True))
-        except FileExistsError as exc:
+            summary = train(
+                cfg,
+                overwrite=args.overwrite,
+                progress=lambda line: print(line, file=sys.stderr, flush=True),
+                resume=args.resume,
+            )
+        except expected as exc:
             raise SystemExit(f"error: {exc}") from None
         print(json.dumps(summary, indent=2))
 

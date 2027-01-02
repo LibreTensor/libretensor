@@ -250,8 +250,9 @@ def test_checkpoint_round_trip(tmp_path):
     raw = read_checkpoint(path)
     assert set(raw) == {
         "format_version", "family", "model_cfg", "class_map", "model_state", "ema_state",
-        "optimizer_state", "step", "epoch", "meta",
+        "optimizer_state", "step", "epoch", "meta", "train_state",
     }
+    assert raw["train_state"] is None  # only a training run stores one
     assert raw["format_version"] == 1 and raw["step"] == 11 and raw["epoch"] == 2
     assert raw["class_map"] == {"ids": [3, 7, 20], "names": ["red", "green", "blue"]}
 

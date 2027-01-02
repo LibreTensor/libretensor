@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 import platform
 import random
 import subprocess
 import time
+import warnings
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -25,7 +27,7 @@ from libretensor.data.collate import collate, ensure_open_file_headroom, targets
 from libretensor.data.transforms import default_eval_transform, default_train_transform
 from libretensor.evaluation.coco_eval import evaluate
 from libretensor.models.registry import build
-from libretensor.training.checkpoint import save_checkpoint
+from libretensor.training.checkpoint import read_checkpoint, save_checkpoint
 
 _NORM_TYPES = (nn.modules.batchnorm._NormBase, nn.GroupNorm, nn.LayerNorm)
 
@@ -158,6 +160,91 @@ def _environment(device: torch.device) -> dict[str, Any]:
 
 _RUN_ARTEFACTS = ("log.jsonl", "last.pt", "best.pt", "meta.json")  # their presence marks a used directory
 _SUBSET_COPIES = {"train": "subset_train.json", "val": "subset_val.json"}
+# A resumed run may change these: where the data and the run are, and how the machine is used.
+_FREE_ON_RESUME = {
+    "data": ("train_ann", "train_images", "val_ann", "val_images", "workers"),
+    "runtime": ("device", "output_dir", "log_interval"),
+}
+
+
+class ResumeError(ValueError):
+    """The run in the output directory cannot be continued with this config, data or machine."""
+
+
+def _data_fingerprint(train_set: CocoDetection, val_set: CocoDetection | None) -> dict[str, Any]:
+    """Which images a run trains and evaluates on, in order; independent of where the files are."""
+
+    def digest(dataset: CocoDetection | None) -> str | None:
+        if dataset is None:
+            return None
+        return hashlib.sha256(",".join(str(i) for i in dataset.image_ids).encode()).hexdigest()
+
+    return {"train": digest(train_set), "val": digest(val_set)}
+
+
+def _write_json(path: Path, content: dict[str, Any]) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(content, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _rng_state(loader_generator: torch.Generator, device: torch.device) -> dict[str, Any]:
+    """State of every random generator the loop draws from, as tensors and plain values."""
+    version, internal, gauss = random.getstate()
+    name, keys, pos, has_gauss, cached = np.random.get_state()
+    return {
+        "python": [version, list(internal), gauss],
+        "numpy": [name, keys.tolist(), int(pos), int(has_gauss), float(cached)],
+        "torch": torch.get_rng_state(),
+        "cuda": torch.cuda.get_rng_state_all() if device.type == "cuda" else [],
+        "loader": loader_generator.get_state(),
+    }
+
+
+def _restore_rng(state: dict[str, Any], loader_generator: torch.Generator, device: torch.device) -> None:
+    version, internal, gauss = state["python"]
+    random.setstate((version, tuple(internal), gauss))
+    name, keys, pos, has_gauss, cached = state["numpy"]
+    np.random.set_state((name, np.array(keys, dtype=np.uint32), pos, has_gauss, cached))
+    torch.set_rng_state(state["torch"])
+    if device.type == "cuda":
+        if len(state["cuda"]) == torch.cuda.device_count():
+            torch.cuda.set_rng_state_all(state["cuda"])
+        else:
+            warnings.warn(
+                "the number of CUDA devices differs from that of the run; the state of their random generators "
+                "is not restored",
+                stacklevel=3,
+            )
+    loader_generator.set_state(state["loader"])
+
+
+def _config_differences(stored: dict[str, Any], current: dict[str, Any]) -> list[str]:
+    """Settings in which a resumed run may not differ from the run it continues."""
+    lines = []
+    for section in sorted(set(stored) | set(current)):
+        old, new = stored.get(section, {}), current.get(section, {})
+        for key in sorted(set(old) | set(new)):
+            if key in _FREE_ON_RESUME.get(section, ()) or old.get(key) == new.get(key):
+                continue
+            lines.append(f"  {section}.{key}: run {old.get(key)!r}, config {new.get(key)!r}")
+    return lines
+
+
+def _keep_log_up_to(path: Path, step: int, evaluated: bool) -> None:
+    """Drop the log records written after the checkpoint that a run resumes from."""
+    kept = []
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue  # a line cut off by the interruption
+            if record["step"] < step or (record["step"] == step and (evaluated or "eval" not in record)):
+                kept.append(line + "\n")
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text("".join(kept), encoding="utf-8")
+    tmp.replace(path)
 
 
 @torch.no_grad()
@@ -187,14 +274,19 @@ def _check_output_dir(out_dir: Path) -> None:
         )
 
 
-def train(cfg: Config, overwrite: bool = False, progress: Callable[[str], None] | None = None) -> dict[str, Any]:
+def train(
+    cfg: Config,
+    overwrite: bool = False,
+    progress: Callable[[str], None] | None = None,
+    resume: bool = False,
+) -> dict[str, Any]:
     """Train the family named in ``cfg`` and return a summary.
 
     Writes into ``cfg.runtime.output_dir``: ``config.toml`` (resolved config),
     copies of the subset files, ``meta.json``, ``log.jsonl``, ``last.pt`` and,
     when evaluation runs, ``best.pt`` (highest AP). The returned dict has
     ``output_dir``, ``steps``, ``epochs``, ``final_loss``, ``metrics`` (last
-    evaluation or ``None``) and ``best_ap``.
+    evaluation or ``None``), ``best_ap`` and ``start_epoch`` (0 unless resumed).
 
     ``progress``, when given, is called with one line of text per logged step
     and per evaluation.
@@ -202,6 +294,18 @@ def train(cfg: Config, overwrite: bool = False, progress: Callable[[str], None] 
     A directory that already holds a run raises ``FileExistsError`` unless
     ``overwrite`` is true. That run's files are then deleted, but only once data
     and model are set up and the model accepts the configured input size.
+
+    ``resume`` continues the run in that directory from its ``last.pt``, i.e. from
+    the end of the last completed epoch: weights, optimizer, EMA, gradient scaler,
+    best AP and the random generators are restored, and an evaluation that the
+    interruption prevented is run first. The config must be the one the run was
+    started with, except for the data paths, ``data.workers``, ``runtime.device``,
+    ``runtime.output_dir`` and ``runtime.log_interval``, and the images, the
+    classes and the use of mixed precision must be those of the run; anything else
+    raises ``ResumeError`` (a ``ValueError``) before a file is touched. Without a
+    ``last.pt``, which is first written at the end of the first epoch, it raises
+    ``FileNotFoundError``. The work of the interrupted epoch is repeated.
+    ``meta.json`` lists every resumption under ``resumed``.
     """
     data, optim = cfg.data, cfg.optim
     if not data.train_ann or not data.train_images:
@@ -210,7 +314,25 @@ def train(cfg: Config, overwrite: bool = False, progress: Callable[[str], None] 
     seed_everything(cfg.runtime.seed)
     device = torch.device(cfg.runtime.device)
     out_dir = Path(cfg.runtime.output_dir)
-    if not overwrite:
+    if resume and overwrite:
+        raise ResumeError("resume and overwrite exclude each other")
+    previous = None
+    if resume:
+        if not (out_dir / "last.pt").exists():
+            raise FileNotFoundError(
+                f"nothing to resume in {out_dir}: there is no last.pt, which is first written at the end of the "
+                "first epoch; start the run again (with overwrite if the directory holds its remains)"
+            )
+        previous = read_checkpoint(out_dir / "last.pt")
+        state = previous.get("train_state")
+        if state is None:
+            raise ResumeError(f"{out_dir / 'last.pt'} holds no training state and cannot be resumed")
+        differences = _config_differences(previous["meta"]["config"], cfg.to_dict())
+        if differences:
+            raise ResumeError("the config differs from the one the run was started with\n" + "\n".join(differences))
+        if previous["epoch"] >= optim.epochs and state["evaluated"]:
+            raise ResumeError(f"the run in {out_dir} is complete ({previous['epoch']} of {optim.epochs} epochs)")
+    elif not overwrite:
         _check_output_dir(out_dir)
 
     subsets: dict[str, Any] = {}
@@ -223,6 +345,8 @@ def train(cfg: Config, overwrite: bool = False, progress: Callable[[str], None] 
 
     train_set = CocoDetection(data.train_ann, data.train_images, subset_file=data.train_subset)
     class_map = train_set.class_map
+    if previous is not None and previous["class_map"] != class_map.to_dict():
+        raise ResumeError("the classes of the training data differ from those of the run")
     family = build(cfg.model.family, cfg.model.params, class_map.num_classes)
     train_transform = (family.train_transform or default_train_transform)(data)
     train_set.transform = train_transform
@@ -234,11 +358,25 @@ def train(cfg: Config, overwrite: bool = False, progress: Callable[[str], None] 
             data.val_ann, data.val_images, class_map, data.val_subset, default_eval_transform(data)
         )
 
+    fingerprint = _data_fingerprint(train_set, val_set)
+    use_amp = optim.amp and device.type == "cuda"
+    if previous is not None:
+        stored = previous["train_state"].get("data")
+        if stored is None:
+            raise ResumeError(f"{out_dir / 'last.pt'} does not say which images the run used and cannot be resumed")
+        for split, what in (("train", "training"), ("val", "validation")):
+            if stored[split] != fingerprint[split]:
+                raise ResumeError(f"the {what} images differ from those of the run")
+        if previous["meta"]["amp"] != use_amp:
+            raise ResumeError(
+                f"mixed precision was {'on' if previous['meta']['amp'] else 'off'} in the run and would be "
+                f"{'on' if use_amp else 'off'} on {device}"
+            )
+
     _check_forward(family.model, data.input_size, family.model_takes_targets)  # before anything is deleted or created
     model, criterion = family.model.to(device), family.criterion.to(device)
     optimizer = build_optimizer(model, optim)
     ema = ModelEMA(model, optim.ema_decay) if optim.ema else None
-    use_amp = optim.amp and device.type == "cuda"
     scaler = torch.amp.GradScaler(device.type, enabled=use_amp)
     updates_applied = 0  # the scaler skips optimizer.step() when gradients are not finite
 
@@ -250,6 +388,7 @@ def train(cfg: Config, overwrite: bool = False, progress: Callable[[str], None] 
 
     if data.workers > 0:
         ensure_open_file_headroom()
+    loader_generator = torch.Generator().manual_seed(cfg.runtime.seed)
     loader = DataLoader(
         train_set,
         batch_size=optim.batch_size,
@@ -257,7 +396,7 @@ def train(cfg: Config, overwrite: bool = False, progress: Callable[[str], None] 
         drop_last=len(train_set) >= optim.batch_size,
         num_workers=data.workers,
         collate_fn=collate,
-        generator=torch.Generator().manual_seed(cfg.runtime.seed),
+        generator=loader_generator,
         worker_init_fn=_seed_worker,
         pin_memory=device.type == "cuda",
     )
@@ -267,28 +406,75 @@ def train(cfg: Config, overwrite: bool = False, progress: Callable[[str], None] 
     final_constant_steps = min(optim.final_constant_epochs * steps_per_epoch, total_steps)
     flat_steps = optim.flat_epochs * steps_per_epoch
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    if overwrite:
-        for name in (*_RUN_ARTEFACTS, *_SUBSET_COPIES.values()):
-            (out_dir / name).unlink(missing_ok=True)
-    dump_config(cfg, out_dir / "config.toml")
-    for split, content in subset_bytes.items():
-        (out_dir / _SUBSET_COPIES[split]).write_bytes(content)
+    start_epoch, step, best_ap, metrics, last_loss, elapsed_before = 0, 0, -1.0, None, float("nan"), 0.0
+    pending_evaluation = False
+    if previous is not None:
+        state = previous["train_state"]
+        start_epoch, step = previous["epoch"], previous["step"]
+        if step != start_epoch * steps_per_epoch:
+            raise ResumeError(
+                f"the run made {step} steps in {start_epoch} epochs, but an epoch now has {steps_per_epoch} steps; "
+                "the training data or the batch size changed"
+            )
+        model.load_state_dict(previous["model_state"])
+        criterion.load_state_dict(state["criterion_state"])
+        optimizer.load_state_dict(previous["optimizer_state"])
+        if ema:
+            ema.module.load_state_dict(previous["ema_state"])
+            ema.updates = state["ema_updates"]
+        if use_amp:
+            scaler.load_state_dict(state["scaler_state"])
+        updates_applied = state["updates_applied"]
+        best_ap, metrics, last_loss = state["best_ap"], state["metrics"], state["last_loss"]
+        elapsed_before, pending_evaluation = state["elapsed_s"], not state["evaluated"]
+        rng_state = state["rng"]
+        previous = {"meta": previous["meta"]}  # the weights are loaded; do not hold a second copy during the run
 
-    meta: dict[str, Any] = {
-        "seed": cfg.runtime.seed,
-        "started": started,
-        "ended": None,
-        "duration_s": None,
-        "git_commit": _git_commit(),
-        "amp": use_amp,
-        "subsets": subsets,
-        **_environment(device),
-    }
-    (out_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if previous is not None:
+        try:
+            meta: dict[str, Any] = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            meta = {k: v for k, v in previous["meta"].items() if k != "config"}
+        meta.update(ended=None, duration_s=None)
+        meta.setdefault("resumed", []).append(
+            {"at": started, "epoch": start_epoch, "git_commit": _git_commit(), "amp": use_amp, **_environment(device)}
+        )
+        _keep_log_up_to(out_dir / "log.jsonl", step, not pending_evaluation)
+    else:
+        if overwrite:
+            for name in (*_RUN_ARTEFACTS, *_SUBSET_COPIES.values()):
+                (out_dir / name).unlink(missing_ok=True)
+        dump_config(cfg, out_dir / "config.toml")
+        for split, content in subset_bytes.items():
+            (out_dir / _SUBSET_COPIES[split]).write_bytes(content)
+        meta = {
+            "seed": cfg.runtime.seed,
+            "started": started,
+            "ended": None,
+            "duration_s": None,
+            "git_commit": _git_commit(),
+            "amp": use_amp,
+            "subsets": subsets,
+            **_environment(device),
+        }
+    _write_json(out_dir / "meta.json", meta)
     checkpoint_meta = {**meta, "config": cfg.to_dict()}
 
-    def save(name: str, epochs_done: int, step: int) -> None:
+    def save(name: str, epochs_done: int, evaluated: bool) -> None:
+        train_state = {
+            "ema_updates": ema.updates if ema else 0,
+            "scaler_state": scaler.state_dict(),
+            "criterion_state": criterion.state_dict(),
+            "updates_applied": updates_applied,
+            "best_ap": best_ap,
+            "metrics": metrics,
+            "last_loss": last_loss,
+            "elapsed_s": elapsed_before + time.time() - start_time,
+            "evaluated": evaluated,  # false: the evaluation due after this epoch has not finished
+            "data": fingerprint,
+            "rng": _rng_state(loader_generator, device),
+        }
         save_checkpoint(
             out_dir / name,
             family=cfg.model.family,
@@ -300,17 +486,54 @@ def train(cfg: Config, overwrite: bool = False, progress: Callable[[str], None] 
             step=step,
             epoch=epochs_done,
             meta=checkpoint_meta,
+            train_state=train_state,
         )
 
-    step, best_ap, metrics, last_loss = 0, -1.0, None, float("nan")
     report = progress or (lambda line: None)
-    with open(out_dir / "log.jsonl", "w", encoding="utf-8") as log:
+    with open(out_dir / "log.jsonl", "a" if previous is not None else "w", encoding="utf-8") as log:
 
         def write_log(record: dict[str, Any]) -> None:
             log.write(json.dumps(record) + "\n")
             log.flush()
 
-        for epoch in range(optim.epochs):
+        def end_epoch(epochs_done: int, saved: bool = False) -> None:
+            """Save ``last.pt``, evaluate when due, and save again with the result."""
+            nonlocal best_ap, metrics
+            due = val_set is not None and (
+                epochs_done % cfg.runtime.eval_interval == 0 or epochs_done == optim.epochs
+            )
+            if not saved:
+                save("last.pt", epochs_done, not due)  # first, so that a failing evaluation does not lose the epoch
+            if not due:
+                return
+            metrics = evaluate(
+                ema.module if ema else model,
+                family.postprocess,
+                val_set,
+                class_map,
+                device,
+                batch_size=optim.batch_size,
+                workers=data.workers,
+                score_thr=cfg.eval.score_thr,
+                nms_iou=cfg.eval.nms_iou,
+                max_det=cfg.eval.max_det,
+            )
+            write_log({"step": step, "epoch": epochs_done - 1, "eval": metrics})
+            report(
+                f"epoch {epochs_done}/{optim.epochs}  "
+                f"AP {metrics['AP']:.3f}  AP50 {metrics['AP50']:.3f}  AP75 {metrics['AP75']:.3f}"
+            )
+            if metrics["AP"] > best_ap:
+                best_ap = metrics["AP"]
+                save("best.pt", epochs_done, True)
+            save("last.pt", epochs_done, True)
+
+        if previous is not None:
+            _restore_rng(rng_state, loader_generator, device)
+            if pending_evaluation:
+                end_epoch(start_epoch, saved=True)
+
+        for epoch in range(start_epoch, optim.epochs):
             _notify(criterion, "on_epoch_start", epoch, optim.epochs)
             _notify(train_transform, "on_epoch_start", epoch, optim.epochs)
             model.train()
@@ -366,34 +589,11 @@ def train(cfg: Config, overwrite: bool = False, progress: Callable[[str], None] 
                     )
                     tick, images_seen = time.time(), 0
 
-            epochs_done = epoch + 1
-            is_last = epochs_done == optim.epochs
-            save("last.pt", epochs_done, step)  # first, so that a failing evaluation does not lose it
-            if val_set is not None and (epochs_done % cfg.runtime.eval_interval == 0 or is_last):
-                metrics = evaluate(
-                    ema.module if ema else model,
-                    family.postprocess,
-                    val_set,
-                    class_map,
-                    device,
-                    batch_size=optim.batch_size,
-                    workers=data.workers,
-                    score_thr=cfg.eval.score_thr,
-                    nms_iou=cfg.eval.nms_iou,
-                    max_det=cfg.eval.max_det,
-                )
-                write_log({"step": step, "epoch": epoch, "eval": metrics})
-                report(
-                    f"epoch {epoch + 1}/{optim.epochs}  "
-                    f"AP {metrics['AP']:.3f}  AP50 {metrics['AP50']:.3f}  AP75 {metrics['AP75']:.3f}"
-                )
-                if metrics["AP"] > best_ap:
-                    best_ap = metrics["AP"]
-                    save("best.pt", epochs_done, step)
+            end_epoch(epoch + 1)
 
     meta["ended"] = _now()
-    meta["duration_s"] = round(time.time() - start_time, 3)
-    (out_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    meta["duration_s"] = round(elapsed_before + time.time() - start_time, 3)
+    _write_json(out_dir / "meta.json", meta)
     return {
         "output_dir": str(out_dir),
         "steps": step,
@@ -401,4 +601,5 @@ def train(cfg: Config, overwrite: bool = False, progress: Callable[[str], None] 
         "final_loss": last_loss,
         "metrics": metrics,
         "best_ap": best_ap if metrics is not None else None,
+        "start_epoch": start_epoch,
     }
