@@ -10,7 +10,7 @@ checkpoint format may still change.
 |---|---|---|
 | YOLOX | [arXiv 2107.08430](https://arxiv.org/abs/2107.08430) | implemented (S, M, L, X) |
 | RTMDet | [arXiv 2212.07784](https://arxiv.org/abs/2212.07784) | implemented (Tiny, S, M, L, X; boxes only) |
-| RT-DETRv2 | [arXiv 2407.17140](https://arxiv.org/abs/2407.17140) | implemented (S) |
+| RT-DETRv2 | [arXiv 2407.17140](https://arxiv.org/abs/2407.17140) | implemented (S, M, L) |
 
 ## Install
 
@@ -57,8 +57,9 @@ where the papers are specific, one for each size in the table above. None of
 them has been trained to the end. The sizes other than YOLOX-S, RTMDet-Tiny
 and RT-DETRv2-S have only been checked to build with the expected number of
 parameters, to train for a few epochs on a small subset and to export; the
-larger ones need a smaller batch size to fit a 32 GB GPU, which their configs
-set; the header of each config gives the memory measured.
+larger YOLOX and RTMDet sizes need a smaller batch size to fit a 32 GB GPU,
+which their configs set; the header of each of these configs gives the memory
+measured.
 
 ## Your own data
 
