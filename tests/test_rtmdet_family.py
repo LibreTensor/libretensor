@@ -22,7 +22,7 @@ SMOKE = "rtmdet_smoke_overfit.toml"
 
 def test_configs_parse():
     configs = {p.name: load_config(p) for p in CONFIG_DIR.glob("rtmdet*.toml")}
-    assert set(configs) == {REFERENCE, SMOKE}
+    assert set(configs) == {REFERENCE, SMOKE, *(f"rtmdet_{size}_coco.toml" for size in "smlx")}
     for name, cfg in configs.items():
         assert cfg.model.family == "rtmdet" and cfg.optim.optimizer == "adamw"
         factor = 4 if name == SMOKE else 1  # the smoke runs use four times the paper's rate
@@ -39,6 +39,21 @@ def test_configs_parse():
     assert (reference.optim.epochs, reference.optim.warmup_steps, reference.optim.flat_epochs) == (300, 1000, 150)
     assert {k: reference.model.params[k] for k in AUG_DEFAULTS} == {
         k: list(v) if isinstance(v, tuple) else v for k, v in AUG_DEFAULTS.items()}
+
+    for size in "smlx":
+        cfg = configs[f"rtmdet_{size}_coco.toml"]
+        small = size == "s"
+        by_size = {"depth_factor", "width_factor"} | (
+            set() if small else {"mosaic_scale", "mosaic_cache_len", "mixup_cache_len", "cache_pop"})
+        assert {k: v for k, v in cfg.model.params.items() if k not in by_size} == {
+            k: v for k, v in reference.model.params.items() if k not in by_size}
+        if not small:
+            assert [cfg.model.params[k] for k in ("mosaic_scale", "mosaic_cache_len", "mixup_cache_len", "cache_pop")] == [
+                [0.1, 2.0], 40, 20, "random"]
+        batch_size = {"l": 32, "x": 16}.get(size, 64)  # the largest of 64, 32, 16 that fit a 32 GB GPU
+        assert cfg.optim == dataclasses.replace(reference.optim, batch_size=batch_size, lr=0.004 * batch_size / 256)
+        assert (cfg.eval, cfg.data) == (reference.eval, reference.data)
+        assert cfg.runtime == dataclasses.replace(reference.runtime, output_dir=f"runs/rtmdet_{size}_coco")
 
     overfit = configs[SMOKE]
     assert overfit.data.input_size == (320, 320)
@@ -120,6 +135,13 @@ def test_model_sizes_of_configs_and_defaults():
     assert _parameter_count({}) == 4_896_168
     assert _parameter_count(load_config(CONFIG_DIR / REFERENCE).model.params) == 4_896_168
     assert _parameter_count(load_config(CONFIG_DIR / SMOKE).model.params) == 2_190_180
+
+
+@pytest.mark.parametrize("size, parameters", [
+    ("s", 8_886_924), ("m", 24_709_188), ("l", 52_315_804), ("x", 94_855_572),
+])
+def test_model_sizes_of_the_larger_configs(size, parameters):
+    assert _parameter_count(load_config(CONFIG_DIR / f"rtmdet_{size}_coco.toml").model.params) == parameters
 
 
 def test_training_end_to_end(coco_dirs):
