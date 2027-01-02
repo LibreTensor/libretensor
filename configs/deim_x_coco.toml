@@ -1,0 +1,111 @@
+# DEIM (arXiv 2412.04234) on D-FINE (arXiv 2410.13842), size X, on full COCO.
+# Not trained yet: no accuracy is claimed. The network and the loss follow the two papers where
+# they specify them.
+#
+# Deviations from the DEIM paper:
+# - no pretrained backbone (the paper's is pretrained on ImageNet), and therefore one learning rate
+#   for the whole model, where the paper trains the backbone of this size at 5e-6;
+# - batch size 8 with the learning rate 1.25e-4, a quarter of the 5e-4 of the paper's table: our rule is
+#   5e-4 * batch_size / 32;
+# - one pass of 52 epochs, the last 2 of them without the strong augmentations: the paper's table has
+#   50 epochs for this size, and the paper turns the augmentation off in the last two.
+#
+# Batch size 16 did not fit in 32 GB of GPU memory (without mixed precision) for a batch with many
+# objects; 8 used about 18.8 GB in a short test of the dense phase, where an image carries the objects of
+# up to eight images. A batch with 161 objects in an image, the most found in an epoch, fitted too.
+# If it does not fit, halve batch_size and lr together and change nothing else.
+#
+# Two pairs of keys must stay equal, or the learning rate and the augmentation phases drift apart:
+# optim.flat_epochs = dense_stop_epoch (the cosine starts where mosaic and mixup stop) and
+# optim.final_constant_epochs = final_epochs (the rate is at its minimum in the final epochs).
+#
+# Expects COCO in data/coco/ (annotations/, train2017/, val2017/); run from the
+# repository root.
+
+[data]
+train_ann = "data/coco/annotations/instances_train2017.json"
+train_images = "data/coco/train2017"
+val_ann = "data/coco/annotations/instances_val2017.json"
+val_images = "data/coco/val2017"
+input_size = [640, 640]        # [height, width], multiples of 32
+workers = 8
+
+[model]
+family = "deim"
+
+[model.params]
+base = "dfine"                 # the detector that is trained
+backbone = "b5"                # HGNetv2-B5; "b0", "b2", "b4" or "b5"
+scalar_affine = false          # a learnable scale and shift after every ReLU of the backbone
+feature_levels = 3             # strides 8, 16 and 32
+encoder_dim = 384
+encoder_ffn_dim = 2048
+hidden_dim = 256               # decoder width
+ffn_dim = 1024
+num_heads = 8
+gelan_dim = 192                # inner width of the fusion blocks
+gelan_depth = 3
+num_decoder_layers = 6
+num_queries = 300
+sampling_points = [3, 6, 3]  # per attention head and feature level, finest level first
+sampling = "bilinear"          # "discrete" exports without a grid-sampling operator
+fdr_bins = 32                  # an edge distribution has fdr_bins + 1 bins
+fdr_a = 0.5                    # the outermost bins move an edge by 2 * fdr_a box sizes
+fdr_c = 0.125                  # curvature of the bin positions
+distill_temperature = 5.0
+dn_queries = 200               # denoising queries of the image with the most objects; 0 = off
+dn_label_noise = 0.5           # a label is redrawn with half this probability
+dn_box_noise = 1.0
+cost_class = 2.0               # weights of the matching cost
+cost_l1 = 5.0
+cost_giou = 2.0
+loss_class = 1.0               # weights of the loss
+loss_l1 = 5.0
+loss_giou = 2.0
+loss_fgl = 0.15                # fine-grained localisation loss on the edge distributions
+loss_ddf = 1.5                 # distillation of the last layer's distributions into the others
+backbone_lr_mult = 1.0         # the only supported value
+photometric = true
+zoom_out = true
+zoom_out_max = 4.0
+iou_crop = true
+iou_crop_prob = 0.8            # probability that the crop step runs at all
+flip_prob = 0.5
+final_epochs = 2               # last epochs: flip and letterbox only
+decoder_activation = "silu"    # in the decoder layers and the box, distribution and quality heads
+class_loss = "mal"             # matchability-aware loss; "vfl" is the varifocal loss of D-FINE
+mal_gamma = 1.5                # exponent of the IoU in the target and of the score in the weight
+mosaic_prob = 0.5              # per image, in the dense phase
+mixup_prob = 0.5               # per batch, in the dense phase
+aug_warmup_epochs = 4          # first epochs: flip and letterbox only
+dense_stop_epoch = 29          # first epoch without mosaic and mixup
+
+[optim]
+optimizer = "adamw"
+lr = 1.25e-4                   # rule: 5e-4 * batch_size / 32; change both together
+batch_size = 8
+momentum = 0.9                 # AdamW beta1
+weight_decay = 1.25e-4
+epochs = 52
+warmup_steps = 2000
+warmup_shape = "quadratic"
+schedule = "cosine"
+flat_epochs = 29               # must equal dense_stop_epoch
+min_lr_ratio = 0.5
+final_constant_epochs = 2      # must equal final_epochs
+grad_clip = 0.1
+amp = false                    # mixed precision is untested for this model
+ema = true
+ema_decay = 0.9999
+
+[eval]
+score_thr = 0.001
+nms_iou = 0.65                 # ignored: this model needs no NMS
+max_det = 300                  # the AP can differ from that with 100; state the value with a result
+
+[runtime]
+seed = 0
+device = "cuda"
+log_interval = 50
+eval_interval = 2
+output_dir = "runs/deim_x_coco"

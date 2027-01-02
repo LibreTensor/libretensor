@@ -1,0 +1,88 @@
+# Smoke test: overfit a small DEIM model on 256 images of val2017 and evaluate on the same
+# images. The resulting AP says nothing about generalisation. Measured on an RTX 5090:
+# AP 0.510, AP50 0.670, AP75 0.563 after 300 epochs, still rising, in 9 min 43 s.
+#
+# The model is DEIM (arXiv 2412.04234) on D-FINE (arXiv 2410.13842), size S, at half the width on
+# the full HGNetv2-B0 backbone. Unlike in the paper, the backbone is not pretrained, the whole model
+# has one learning rate and the input size is fixed. The run has all four phases of the
+# augmentation: flip only, then mosaic and mixup on top, then flip only in the last two phases,
+# because the other augmentations are off.
+#
+# Two pairs of keys must stay equal: optim.flat_epochs = dense_stop_epoch and
+# optim.final_constant_epochs = final_epochs.
+#
+# Expects data/coco/annotations/instances_val2017.json and data/coco/val2017/.
+# To recreate the subset file:
+#   python -m libretensor make-subset --ann data/coco/annotations/instances_val2017.json \
+#       --count 256 --seed 0 --out configs/subsets/val2017_seed0_n256.json
+
+[data]
+train_ann = "data/coco/annotations/instances_val2017.json"
+train_images = "data/coco/val2017"
+train_subset = "configs/subsets/val2017_seed0_n256.json"
+val_ann = "data/coco/annotations/instances_val2017.json"    # deliberately the training images
+val_images = "data/coco/val2017"
+val_subset = "configs/subsets/val2017_seed0_n256.json"
+input_size = [320, 320]
+workers = 4
+
+[model]
+family = "deim"
+
+[model.params]
+base = "dfine"
+backbone = "b0"
+scalar_affine = true
+feature_levels = 3
+encoder_dim = 128
+encoder_ffn_dim = 512
+hidden_dim = 128
+ffn_dim = 512
+num_heads = 8
+gelan_dim = 32
+gelan_depth = 1
+num_decoder_layers = 3
+num_queries = 100
+dn_queries = 100
+decoder_activation = "silu"
+class_loss = "mal"
+mal_gamma = 1.5
+photometric = false            # besides mosaic and mixup: horizontal flip + letterbox only
+zoom_out = false
+iou_crop = false
+flip_prob = 0.5
+mosaic_prob = 0.5              # per image, in the epochs 4 to 153
+mixup_prob = 0.5               # per batch, in the same epochs
+aug_warmup_epochs = 4
+dense_stop_epoch = 154
+final_epochs = 2
+
+[optim]
+optimizer = "adamw"
+lr = 2e-4
+batch_size = 16
+momentum = 0.9                 # AdamW beta1
+weight_decay = 1e-4
+epochs = 300
+warmup_steps = 80              # 5 epochs of 16 steps
+warmup_shape = "quadratic"
+schedule = "cosine"
+flat_epochs = 154              # must equal dense_stop_epoch
+min_lr_ratio = 0.5
+final_constant_epochs = 2      # must equal final_epochs
+grad_clip = 0.1
+amp = false
+ema = true
+ema_decay = 0.9999
+
+[eval]
+score_thr = 0.001
+nms_iou = 0.65                 # ignored: this model needs no NMS
+max_det = 100
+
+[runtime]
+seed = 0
+device = "cuda"
+log_interval = 10
+eval_interval = 20
+output_dir = "runs/deim_smoke_overfit"
