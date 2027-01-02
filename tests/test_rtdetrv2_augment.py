@@ -79,6 +79,29 @@ def test_brightness_is_a_blend_with_black():
     assert augment.adjust_brightness(_float([[[240, 100, 0]]]), 1.125).tolist() == [[[255, 113, 0]]]  # 270 clamped
 
 
+@pytest.mark.parametrize("rows", [1, 7, 32, 50, 1000])
+def test_colour_operations_do_not_depend_on_the_block_height(monkeypatch, rows):
+    image = np.random.default_rng(0).integers(0, 256, (50, 31, 3)).astype(np.float32)
+    image[:20] //= 4  # the blocks differ in their mean grey
+    operations = (
+        lambda: augment.adjust_brightness(image, 1.1),
+        lambda: augment.adjust_contrast(image, 1.4),
+        lambda: augment.adjust_saturation(image, 0.6),
+        lambda: augment.shift_hue(image, 7),
+    )
+    grey = np.floor(image @ augment.LUMA + np.float32(0.5))
+    mean = np.float32(np.floor(grey.mean(dtype=np.float64) + 0.5))
+    before = image.copy()
+    monkeypatch.setattr(augment, "BLOCK_ROWS", 50)  # the whole image at once
+    whole = [operation() for operation in operations]
+    assert np.array_equal(whole[1], np.clip(np.floor(mean + np.float32(1.4) * (image - mean) + 0.5), 0, 255))
+    monkeypatch.setattr(augment, "BLOCK_ROWS", rows)
+    for operation, expected in zip(operations, whole, strict=True):
+        out = operation()
+        assert out.dtype == np.float32 and np.array_equal(out, expected)
+    assert np.array_equal(image, before)
+
+
 def test_contrast_is_a_blend_with_the_rounded_mean_grey():
     # The mean of the grey values 124 and 1 is 62.5, which becomes 63.
     assert augment.adjust_contrast(_float(PAIR), 0.5).tolist() == [[[132, 82, 57], [32, 32, 32]]]  # 131.5, 81.5, 56.5

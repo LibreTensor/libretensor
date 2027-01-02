@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 import warnings
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -44,6 +45,15 @@ MIN_IOUS = (0.0, 0.1, 0.3, 0.5, 0.7, 0.9, 1.0)  # 1: no crop
 CROP_ATTEMPTS = 40  # per threshold
 CROP_SCALE = (0.3, 1.0)  # crop side relative to the image side
 MAX_CROP_ASPECT = 2.0  # limit of height / width and of width / height
+BLOCK_ROWS = 32  # rows per step of a colour operation: its temporary arrays stay in the cache of the processor
+
+
+def _by_rows(operation: Callable[[np.ndarray], np.ndarray], image: np.ndarray) -> np.ndarray:
+    """Apply an operation that treats every pixel on its own block by block; the result is that on the whole image."""
+    out = np.empty_like(image)
+    for top in range(0, image.shape[0], BLOCK_ROWS):
+        out[top : top + BLOCK_ROWS] = operation(image[top : top + BLOCK_ROWS])
+    return out
 
 
 def _to_bytes(values: np.ndarray) -> np.ndarray:
@@ -58,23 +68,33 @@ def _grey(image: np.ndarray) -> np.ndarray:
 
 def adjust_brightness(image: np.ndarray, factor: float) -> np.ndarray:
     """Blend with black. Images are float32 ``[H, W, 3]`` holding whole numbers 0 ... 255, here and below."""
-    return _to_bytes(image * np.float32(factor))
+    return _by_rows(lambda rows: _to_bytes(rows * np.float32(factor)), image)
 
 
 def adjust_contrast(image: np.ndarray, factor: float) -> np.ndarray:
     """Blend with the mean grey of the image, a whole number."""
-    mean = np.float32(math.floor(float(_grey(image).mean(dtype=np.float64)) + 0.5))
-    return _to_bytes(mean + np.float32(factor) * (image - mean))
+    blocks = (image[top : top + BLOCK_ROWS] for top in range(0, image.shape[0], BLOCK_ROWS))
+    total = sum(float(_grey(rows).sum(dtype=np.float64)) for rows in blocks)  # exact: a sum of whole numbers
+    mean = np.float32(math.floor(total / (image.shape[0] * image.shape[1]) + 0.5))
+    return _by_rows(lambda rows: _to_bytes(mean + np.float32(factor) * (rows - mean)), image)
 
 
 def adjust_saturation(image: np.ndarray, factor: float) -> np.ndarray:
     """Blend with the greyscale image."""
-    grey = _grey(image)
-    return _to_bytes(grey + np.float32(factor) * (image - grey))
+
+    def blend(rows: np.ndarray) -> np.ndarray:
+        grey = _grey(rows)
+        return _to_bytes(grey + np.float32(factor) * (rows - grey))
+
+    return _by_rows(blend, image)
 
 
 def shift_hue(image: np.ndarray, steps: int) -> np.ndarray:
     """Turn the hue by ``steps / 256`` of a full turn in the hexcone model; saturation and value stay."""
+    return _by_rows(lambda rows: _shift_hue(rows, steps), image)
+
+
+def _shift_hue(image: np.ndarray, steps: int) -> np.ndarray:
     red, green, blue = image[..., 0], image[..., 1], image[..., 2]
     value = image.max(axis=-1)
     chroma = value - image.min(axis=-1)
