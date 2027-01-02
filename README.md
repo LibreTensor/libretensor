@@ -8,9 +8,9 @@ checkpoint format may still change.
 
 | Model | Paper | Status |
 |---|---|---|
-| YOLOX | [arXiv 2107.08430](https://arxiv.org/abs/2107.08430) | implemented |
-| RTMDet | [arXiv 2212.07784](https://arxiv.org/abs/2212.07784) | implemented (boxes only) |
-| RT-DETRv2 | [arXiv 2407.17140](https://arxiv.org/abs/2407.17140) | implemented (S variant) |
+| YOLOX | [arXiv 2107.08430](https://arxiv.org/abs/2107.08430) | implemented (S, M, L, X) |
+| RTMDet | [arXiv 2212.07784](https://arxiv.org/abs/2212.07784) | implemented (Tiny, S, M, L, X; boxes only) |
+| RT-DETRv2 | [arXiv 2407.17140](https://arxiv.org/abs/2407.17140) | implemented (S) |
 
 ## Install
 
@@ -52,9 +52,13 @@ epoch when the same command is given `--resume`; the epoch that was interrupted
 is repeated. The config, the images and the use of mixed precision must be
 those of the run.
 
-`configs/yolox_s_coco.toml`, `configs/rtmdet_tiny_coco.toml` and
-`configs/rtdetrv2_s_coco.toml` are full-COCO recipes that follow the papers
-where the papers are specific. They have not been trained yet.
+The `configs/*_coco.toml` files are full-COCO recipes that follow the papers
+where the papers are specific, one for each size in the table above. None of
+them has been trained to the end. The sizes other than YOLOX-S, RTMDet-Tiny
+and RT-DETRv2-S have only been checked to build with the expected number of
+parameters, to train for a few epochs on a small subset and to export; the
+larger ones need a smaller batch size to fit a 32 GB GPU, which their configs
+set; the header of each config gives the memory measured.
 
 ## Your own data
 
