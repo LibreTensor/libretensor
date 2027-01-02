@@ -1,25 +1,32 @@
-"""D-FINE training augmentation: the pipeline of RT-DETRv2 with a longer final phase by default."""
+"""D-FINE training augmentation: the two-phase pipeline of RT-DETRv2, built with this family's own options."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from libretensor.models.rtdetrv2 import augment as rtdetr
+from libretensor.models.rtdetrv2.augment import Rtdetrv2TrainTransform
+from libretensor.models.rtdetrv2.augment import validate_options as _validate
 
-AUG_DEFAULTS: dict[str, Any] = {**rtdetr.AUG_DEFAULTS, "final_epochs": 4}
+AUG_DEFAULTS: dict[str, Any] = {
+    "final_epochs": 4,
+    "photometric": True,
+    "zoom_out": True,
+    "zoom_out_max": 4.0,
+    "iou_crop": True,
+    "iou_crop_prob": 0.8,
+    "flip_prob": 0.5,
+}
 
 
 def validate_options(cfg: dict[str, Any]) -> None:
     """Raise ``ValueError`` for an invalid augmentation option; missing ones take their default."""
-    rtdetr.validate_options({**AUG_DEFAULTS, **cfg})
+    _validate({**AUG_DEFAULTS, **cfg})
 
 
-class DfineTrainTransform(rtdetr.Rtdetrv2TrainTransform):
-    """Two-phase training pipeline; only the :data:`AUG_DEFAULTS` keys of ``cfg`` are read.
+def train_transform(data_cfg: Any, cfg: dict[str, Any]) -> Rtdetrv2TrainTransform:
+    """The training pipeline; only the :data:`AUG_DEFAULTS` keys of ``cfg`` are read.
 
     - strong phase: photometric distortion -> zoom-out -> IoU crop -> flip -> letterbox;
     - final phase, the last ``final_epochs`` epochs: flip -> letterbox.
     """
-
-    def __init__(self, data_cfg: Any, cfg: dict[str, Any]) -> None:
-        super().__init__(data_cfg, {**AUG_DEFAULTS, **cfg})
+    return Rtdetrv2TrainTransform(data_cfg, {key: cfg.get(key, default) for key, default in AUG_DEFAULTS.items()})

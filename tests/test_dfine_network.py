@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from libretensor.config import OptimConfig
+from libretensor.models.detr import ConvBN, MultiHeadAttention, initial_offsets, logit
 from libretensor.models.dfine.denoise import attention_mask, build_denoising, slot_layout
 from libretensor.models.dfine.network import (
     NETWORK_DEFAULTS,
@@ -32,8 +33,6 @@ from libretensor.models.dfine.network import (
     sincos_encoding,
     weighting_function,
 )
-from libretensor.models.rtdetrv2 import network as rtdetr
-from libretensor.models.rtdetrv2.network import MultiHeadAttention, logit
 from libretensor.training import trainer
 
 pytestmark = pytest.mark.usefixtures("one_thread")
@@ -300,12 +299,15 @@ def test_positional_encoding_golden_values():
     assert {k: token[k].item() for k in expected} == pytest.approx(expected, abs=1e-6)
 
 
-def test_positional_encoding_is_that_of_rtdetrv2_with_its_halves_exchanged():
-    ours, theirs = sincos_encoding(5, 7, 16), rtdetr.sincos_encoding(5, 7, 16)
-    assert torch.equal(ours[:, :8], theirs[:, 8:]) and torch.equal(ours[:, 8:], theirs[:, :8])
-    assert not torch.equal(ours, theirs)
-    rows = torch.arange(5).repeat_interleave(7)[:, None] * torch.tensor([1.0, 0.1, 0.01, 0.001])
-    torch.testing.assert_close(ours[:, :4], rows.sin(), atol=1e-6, rtol=0)
+def test_positional_encoding_has_the_rows_in_its_first_half():
+    ours = sincos_encoding(5, 7, 16)
+    omega = torch.tensor([1.0, 0.1, 0.01, 0.001])
+    rows = torch.arange(5).repeat_interleave(7)[:, None] * omega
+    cols = torch.arange(7).repeat(5)[:, None] * omega
+    expected = torch.cat((rows.sin(), rows.cos(), cols.sin(), cols.cos()), dim=1)
+    torch.testing.assert_close(ours, expected, atol=1e-6, rtol=0)
+    # A map with unequal sides tells the two orders apart.
+    assert not torch.allclose(ours, expected.roll(8, dims=1), atol=1e-3)
 
 
 def test_encoder_layer_uses_the_row_first_encoding_and_gelu():
@@ -322,7 +324,7 @@ def test_encoder_layer_uses_the_row_first_encoding_and_gelu():
         exact = hidden * 0.5 * (1 + torch.erf(hidden / math.sqrt(2)))
         expected = layer.norm2(t + layer.ffn[2](exact)).transpose(1, 2).unflatten(2, (2, 3))
         torch.testing.assert_close(layer(x, (2, 3)), expected, atol=1e-5, rtol=0)
-        layer._encodings = {key: rtdetr.sincos_encoding(2, 3, 64) for key in layer._encodings}
+        layer._encodings = {key: sincos_encoding(2, 3, 64).roll(32, dims=1) for key in layer._encodings}
         assert (layer(x, (2, 3)) - expected).abs().max() > 1e-3  # the other order gives another output
 
 
@@ -362,8 +364,6 @@ def test_anchors():
     assert valid.all() and anchors.dtype == torch.float32
     three = make_anchors([(8, 8), (4, 4), (2, 2)])[0]
     assert three[[0, 64, 80], 2].tolist() == pytest.approx([0.05, 0.1, 0.2])
-    # The same boxes as the other transformer family for three levels.
-    torch.testing.assert_close(three, rtdetr.make_anchors([(8, 8), (4, 4), (2, 2)], (64, 64)), atol=1e-7, rtol=0)
     # A centre of exactly 0.01 or 0.99 is not valid; the comparison is exact.
     edge = make_anchors([(50, 50)])[1].view(50, 50)
     assert not edge[0].any() and not edge[-1].any() and not edge[:, 0].any() and edge[1:-1, 1:-1].all()
@@ -382,7 +382,7 @@ def test_stem_padding_and_pooling_golden_values():
     padded = pad_bottom_right(a)
     assert padded[0, 0].tolist() == [[-1, 2, 0], [3, -4, 0], [0, 0, 0]]
     assert F.max_pool2d(padded, 2, stride=1)[0, 0].tolist() == [[3, 2], [3, 0]]
-    conv = rtdetr.ConvBN(1, 1, 2)
+    conv = ConvBN(1, 1, 2)
     assert conv.conv.padding == (0, 0) and conv(padded).shape == (1, 1, 2, 2)
 
 
@@ -491,28 +491,45 @@ def test_deformable_attention_has_no_projections():
     assert (count(full.offsets), count(full.weights), count(full)) == (49_344, 24_672, 74_016)
     assert count(DeformableAttention(128, 8, (6, 6), "bilinear")) == 37_152
 
-    # It is the attention of the other transformer family with identities as its two projections.
-    theirs = rtdetr.DeformableAttention(16, 4, (2, 3), "bilinear")
-    theirs.load_state_dict(ours.state_dict(), strict=False)
     with torch.no_grad():
         for name, param in ours.named_parameters():
             param.normal_(std=0.3)
-        theirs.load_state_dict(ours.state_dict(), strict=False)
-        for linear in (theirs.value, theirs.out):
-            linear.weight.copy_(torch.eye(16))
-            linear.bias.zero_()
         sizes = [(4, 6), (2, 3)]
         query, memory = torch.randn(2, 5, 16), torch.randn(2, 30, 16)
         ref = torch.rand(2, 5, 4)
         ref[0, 0] = torch.tensor([0.5, 1.2, -0.3, 0.0])  # a decoded box may be degenerate or outside the image
         out = ours(query, ref, memory, sizes)
         assert out.shape == (2, 5, 16) and out.isfinite().all()
-        torch.testing.assert_close(out, theirs(query, ref, memory, sizes), atol=1e-6, rtol=0)
+        # Each head reads its own four channels of the memory at its points and adds them up with its weights.
+        locations = ours.locations(query, ref)  # [B, T, M, P, 2]
+        weights = ours.weights(query).view(2, 5, 4, 5).softmax(dim=-1)
+        expected = torch.zeros(2, 5, 4, 4)
+        first_token, first_point = 0, 0
+        for (rows, cols), points in zip(sizes, (2, 3)):
+            level = memory[:, first_token : first_token + rows * cols].transpose(1, 2).reshape(2, 4, 4, rows, cols)
+            for head in range(4):
+                grid = 2 * locations[:, :, head, first_point : first_point + points] - 1
+                read = F.grid_sample(level[:, head], grid, mode="bilinear", padding_mode="zeros", align_corners=False)
+                weight = weights[:, :, head, first_point : first_point + points]
+                expected[:, :, head] += (read * weight[:, None]).sum(dim=-1).transpose(1, 2)
+            first_token, first_point = first_token + rows * cols, first_point + points
+        torch.testing.assert_close(out, expected.flatten(2), atol=1e-6, rtol=0)
         # Head 2 reads the channels 8 to 11 of the memory and writes the same channels.
         changed = memory.clone()
         changed[..., 8:12] += 1.0
         difference = (ours(query, ref, changed, sizes) - out).abs().amax(dim=(0, 1))
         assert (difference[8:12] > 1e-3).all() and difference[:8].max() == 0 and difference[12:].max() == 0
+
+
+def test_initial_offsets_of_eight_heads_reach_the_border_of_the_unit_square():
+    """One direction per head, scaled so that its larger component is 1; the rank of a point within its level."""
+    offsets = initial_offsets(8, (3, 6, 3))
+    assert offsets.shape == (8, 12, 2)
+    directions = torch.tensor(
+        [[1.0, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]])
+    torch.testing.assert_close(offsets[:, 0], directions, atol=1e-6, rtol=0)
+    rank = torch.tensor([1.0, 2, 3, 1, 2, 3, 4, 5, 6, 1, 2, 3])
+    torch.testing.assert_close(offsets, directions[:, None] * rank[:, None], atol=1e-5, rtol=0)
 
 
 @pytest.mark.parametrize("points", [(3, 6, 3), (6, 6)])
@@ -702,8 +719,8 @@ def test_selection_zeroes_invalid_tokens_and_gives_them_the_unit_box():
     other = selection(changed, anchors, valid, 12)
     assert all(torch.equal(a, b) for a, b in zip(everything, other))
 
-    # The valid ones are the selection of the other transformer family on the same tokens.
-    plain = rtdetr.QuerySelection.forward(selection, memory[:, valid], anchors[valid], 9)
+    # The valid ones are the selection among the valid tokens alone.
+    plain = selection(memory[:, valid], anchors[valid], valid[valid], 9)
     for ours, theirs in zip(everything, plain):
         torch.testing.assert_close(ours[~is_shared], theirs.flatten(0, 1), atol=1e-6, rtol=0)
 
@@ -1151,7 +1168,7 @@ def test_initial_parameters():
         attention = layer.cross_attention
         assert (attention.offsets.weight == 0).all() and (attention.weights.weight == 0).all()
         assert (attention.weights.bias == 0).all()
-        assert torch.equal(attention.offsets.bias, rtdetr.initial_offsets(4, (3, 6, 3)).flatten())
+        assert torch.equal(attention.offsets.bias, initial_offsets(4, (3, 6, 3)).flatten())
     encoder_layer = net.encoder.aifi
     for linear, fan_in in ((encoder_layer.ffn[0], 128), (encoder_layer.ffn[2], 96)):
         assert within(linear.weight, 1 / math.sqrt(fan_in)) and within(linear.bias, 1 / math.sqrt(fan_in))

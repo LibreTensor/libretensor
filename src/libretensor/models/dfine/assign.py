@@ -13,7 +13,7 @@ import torch
 from torch import Tensor
 
 from libretensor.boxes import cxcywh_to_xyxy
-from libretensor.models.rtdetrv2.assign import CostWeights, assign, classification_cost
+from libretensor.models.detr import CostWeights, assign, classification_cost
 
 NAN_COST = 1.0  # a cost that is not a number counts as this
 

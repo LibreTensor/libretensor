@@ -21,10 +21,10 @@ from torch.nn.functional import binary_cross_entropy_with_logits
 
 from libretensor.boxes import xyxy_to_cxcywh
 from libretensor.models import validate
+from libretensor.models.detr import CostWeights
 from libretensor.models.dfine.assign import iou_and_giou, match_image, to_corners, union_set
 from libretensor.models.dfine.denoise import slot_layout
 from libretensor.models.dfine.network import NETWORK_DEFAULTS, check_fdr, weighting_function
-from libretensor.models.rtdetrv2.assign import CostWeights
 
 VFL_ALPHA = 0.75
 VFL_GAMMA = 2.0

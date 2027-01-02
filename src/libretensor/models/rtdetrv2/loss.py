@@ -3,6 +3,9 @@
 The RT-DETR papers print the weights of the loss and the alpha and gamma of its class term, but
 not its form. Varifocal loss (arXiv 2008.13367) with the IoU of the matched pair as target has the
 same alpha and gamma and ties the class score to the localisation, as the papers ask for.
+
+Every logit of every query enters the class term, those of padding slots and of negative
+denoising slots as background.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ from torch.nn.functional import binary_cross_entropy_with_logits
 from libretensor.boxes import cxcywh_to_xyxy, xyxy_to_cxcywh
 from libretensor.models import validate
 from libretensor.models.rtdetrv2.assign import CostWeights, iou_and_giou, match_image
+from libretensor.models.rtdetrv2.denoise import slot_layout
 
 VFL_ALPHA = 0.75
 VFL_GAMMA = 2.0
@@ -41,55 +45,41 @@ class Pairs(NamedTuple):
     gt: Tensor  # index into the ground truths of the whole batch
 
 
-def varifocal_loss(logits: Tensor, target: Tensor) -> Tensor:
-    """BCE per element, weighted by the target where it is positive, else by ``alpha * p^gamma``.
+def varifocal_loss(logits: Tensor, target: Tensor, matched: Tensor) -> Tensor:
+    """BCE per element, weighted by the target where ``matched`` (bool) is set, else by ``alpha * p^gamma``.
 
-    The factor ``p^gamma`` carries gradient; the papers do not say whether it should.
+    The weight carries no gradient. A matched element whose target is 0 therefore has the value 0
+    and no gradient; it is not treated as background.
     """
-    weight = torch.where(target > 0, target, VFL_ALPHA * logits.sigmoid() ** VFL_GAMMA)
+    background = VFL_ALPHA * logits.detach().sigmoid() ** VFL_GAMMA
+    weight = torch.where(matched, target, background)
     return weight * binary_cross_entropy_with_logits(logits, target, reduction="none")
 
 
-def denoising_layout(
-    num_gt: Sequence[int], dn_slots: Tensor | None, dn_ignore: Tensor | None, width: int
-) -> tuple[Tensor, Tensor, int]:
-    """Rebuild which denoising slot belongs to which ground truth.
+def denoising_positives(num_gt: Sequence[int], dn_groups: Tensor | None, width: int) -> tuple[Tensor, int]:
+    """Rebuild which of the ``width`` denoising slots of every image reconstructs which ground truth.
 
-    The first ``dn_slots[b]`` of the ``width`` slots of image ``b`` are valid. They consist of
-    groups of ``2 * G_b`` slots: a positive slot per ground truth, then a negative one per ground
-    truth. Returns the positives ``[P, 3]`` as ``(image, slot, batch-wide ground-truth index)``, the
-    bool mask ``[B, width]`` of the slots that take part in the loss, and the number of positives.
-    Raises ``ValueError`` if slots and ground truths do not fit.
+    ``dn_groups`` is the number of groups ``R``. A group is ``2 g`` slots, ``g = width / (2 R)``:
+    ``g`` positive slots in the order of the ground truths, then ``g`` negative ones. Returns the
+    positive slots that have a ground truth, ``[P, 3]`` as ``(image, slot, batch-wide ground-truth
+    index)``, and ``R``. Raises ``ValueError`` if slots, groups and ground truths do not fit.
     """
-    batch = len(num_gt)
-    if dn_slots is None or dn_slots.is_floating_point() or dn_slots.dtype == torch.bool or dn_slots.shape != (batch,):
-        got = None if dn_slots is None else (dn_slots.dtype, tuple(dn_slots.shape))
-        raise ValueError(f"dn_slots must be an integer tensor of shape ({batch},), got {got}")
-    if dn_ignore is None or dn_ignore.dtype != torch.bool or dn_ignore.shape != (batch, width):
-        got = None if dn_ignore is None else (dn_ignore.dtype, tuple(dn_ignore.shape))
-        raise ValueError(f"dn_ignore must be a bool tensor of shape ({batch}, {width}), got {got}")
-
-    negative = torch.zeros(batch, width, dtype=torch.bool)
-    valid = torch.zeros(batch, width, dtype=torch.bool)
-    positives = [torch.zeros(0, 3, dtype=torch.int64)]
-    offset = 0
-    for image, (count, slots) in enumerate(zip(num_gt, dn_slots.tolist())):
-        fits = slots == 0 if count == 0 else slots > 0 and slots % (2 * count) == 0
-        if not fits or slots > width:
-            raise ValueError(f"image {image}: {slots} of {width} denoising slots do not fit {count} ground truths")
-        if count > 0:
-            slot = torch.arange(slots)
-            is_negative = slot % (2 * count) >= count
-            valid[image, :slots] = True
-            negative[image, :slots] = is_negative
-            slot = slot[~is_negative]
-            positives.append(torch.stack((torch.full_like(slot, image), slot, offset + slot % count), dim=1))
-        offset += count
-
-    if (dn_ignore & ~negative.to(dn_ignore.device)).any():
-        raise ValueError("dn_ignore is set for a slot that is not a valid negative")
-    table = torch.cat(positives)
-    return table.to(dn_ignore.device), valid.to(dn_ignore.device) & ~dn_ignore, table.shape[0]
+    integer = dn_groups is not None and not dn_groups.is_floating_point() and dn_groups.dtype != torch.bool
+    if not integer or dn_groups.numel() != 1 or dn_groups.ndim != 0:
+        got = None if dn_groups is None else (dn_groups.dtype, tuple(dn_groups.shape))
+        raise ValueError(f"dn_groups must be an integer scalar tensor, got {got}")
+    groups = int(dn_groups)
+    if groups < 1 or width % (2 * groups):
+        raise ValueError(f"{width} denoising slots cannot be {groups} groups of positive and negative slots")
+    per_kind = width // (2 * groups)
+    if max(num_gt, default=0) > per_kind:
+        raise ValueError(
+            f"an image has {max(num_gt)} ground truths, but a denoising group has only {per_kind} positive slots"
+        )
+    layout = slot_layout(num_gt, groups, per_kind)
+    image, slot = (layout.real & ~layout.negative[None]).nonzero(as_tuple=True)
+    first_gt = torch.tensor([0, *num_gt[:-1]], dtype=torch.int64).cumsum(0)
+    return torch.stack((image, slot, first_gt[image] + layout.gt_index[slot]), dim=1), groups
 
 
 class Rtdetrv2Criterion(nn.Module):
@@ -97,7 +87,7 @@ class Rtdetrv2Criterion(nn.Module):
 
     Each output set has its own one-to-one matching and weight 1. The class term is summed over
     all queries and classes, the box terms over the matched pairs; all are divided by the number
-    of ground truths in the batch, for denoising slots by the number of positive slots. Only the
+    of ground truths in the batch, for denoising slots times the number of groups. Only the
     :data:`CRITERION_DEFAULTS` keys of ``cfg`` are read.
     """
 
@@ -132,30 +122,30 @@ class Rtdetrv2Criterion(nn.Module):
         num_dn = width - enc_logits.shape[1]
         if num_dn < 0:
             raise ValueError(f"the decoder has {width} queries, fewer than the {enc_logits.shape[1]} selected ones")
+        device = dec_logits.device
 
         num_gt = [len(target["labels"]) for target in targets]
+        normaliser = max(sum(num_gt), 1)
         height_width = train["size"].float()
         scale = height_width.flip(0).repeat(2)  # (W, H, W, H)
-        gt_boxes = xyxy_to_cxcywh(torch.cat([t["boxes"].float().reshape(-1, 4) for t in targets])) / scale
-        gt_labels = torch.cat([t["labels"].long() for t in targets])
+        gt_boxes = xyxy_to_cxcywh(torch.cat([t["boxes"].float().reshape(-1, 4) for t in targets]).to(device)) / scale
+        gt_labels = torch.cat([t["labels"].long() for t in targets]).to(device)
 
         # The sets are the decoder layers in order, then the query selection.
         logits = torch.cat((dec_logits[:, :, num_dn:], enc_logits[None]))
         boxes = torch.cat((dec_boxes[:, :, num_dn:], enc_boxes[None]))
         pairs = self._match(logits.detach(), boxes.detach(), gt_boxes, gt_labels, num_gt)
-        everything = torch.ones(logits.shape[1:3], dtype=torch.bool, device=logits.device)
-        terms = self._set_loss(logits, boxes, pairs, gt_boxes, gt_labels, everything, max(sum(num_gt), 1))
+        terms = self._set_loss(logits, boxes, pairs, gt_boxes, gt_labels, normaliser)
         totals = terms.sum(dim=0)
         last = num_layers - 1
 
         loss_dn = logits.new_zeros(())
         if num_dn > 0:
-            positives, use, num_pos = denoising_layout(num_gt, train.get("dn_slots"), train.get("dn_ignore"), num_dn)
-            layer = torch.arange(num_layers, device=logits.device).repeat_interleave(num_pos)
-            dn_pairs = Pairs(layer, *positives.repeat(num_layers, 1).unbind(1))
+            positives, groups = denoising_positives(num_gt, train.get("dn_groups"), num_dn)
+            layer = torch.arange(num_layers, device=device).repeat_interleave(positives.shape[0])
+            dn_pairs = Pairs(layer, *positives.to(device).repeat(num_layers, 1).unbind(1))
             loss_dn = self._set_loss(
-                dec_logits[:, :, :num_dn], dec_boxes[:, :, :num_dn],
-                dn_pairs, gt_boxes, gt_labels, use, max(num_pos, 1),
+                dec_logits[:, :, :num_dn], dec_boxes[:, :, :num_dn], dn_pairs, gt_boxes, gt_labels, normaliser * groups
             ).sum()
 
         return {
@@ -185,28 +175,23 @@ class Rtdetrv2Criterion(nn.Module):
         return Pairs(*torch.tensor(rows, dtype=torch.int64, device=logits.device).reshape(-1, 4).unbind(1))
 
     def _set_loss(
-        self,
-        logits: Tensor,
-        boxes: Tensor,
-        pairs: Pairs,
-        gt_boxes: Tensor,
-        gt_labels: Tensor,
-        use: Tensor,
-        normaliser: int,
+        self, logits: Tensor, boxes: Tensor, pairs: Pairs, gt_boxes: Tensor, gt_labels: Tensor, normaliser: int
     ) -> Tensor:
         """Weighted class, L1 and GIoU term of every set: ``[3, S]``.
 
-        ``logits [S, B, Q, C]``, ``boxes [S, B, Q, 4]``; the queries outside ``use [B, Q]`` do not
-        enter the class term.
+        ``logits [S, B, Q, C]``, ``boxes [S, B, Q, 4]``. The target of a pair is its IoU, at the
+        class of its ground truth; every other element has the target 0.
         """
         matched = boxes[pairs.set_index, pairs.image, pairs.query]
         wanted = gt_boxes[pairs.gt]
         iou, giou = iou_and_giou(cxcywh_to_xyxy(matched), cxcywh_to_xyxy(wanted))
 
+        element = (pairs.set_index, pairs.image, pairs.query, gt_labels[pairs.gt])
         target = torch.zeros_like(logits)
-        target[pairs.set_index, pairs.image, pairs.query, gt_labels[pairs.gt]] = iou.detach().clamp(0.0, 1.0)
-        # Unused queries are dropped rather than multiplied by 0, so even a non-finite output has no effect.
-        loss_cls = varifocal_loss(logits[:, use], target[:, use]).sum(dim=(1, 2))
+        target[element] = iou.detach()
+        is_matched = torch.zeros_like(logits, dtype=torch.bool)
+        is_matched[element] = True
+        loss_cls = varifocal_loss(logits, target, is_matched).sum(dim=(1, 2, 3))
 
         def per_set(values: Tensor) -> Tensor:
             return values.new_zeros(logits.shape[0]).index_add(0, pairs.set_index, values)

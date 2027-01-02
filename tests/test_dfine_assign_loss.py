@@ -22,7 +22,7 @@ from libretensor.models.dfine.loss import (
     varifocal_loss,
 )
 from libretensor.models.dfine.network import decode, decode_corners, edge_offsets, weighting_function
-from libretensor.models.rtdetrv2.assign import CostWeights, classification_cost
+from libretensor.models.detr import CostWeights, classification_cost
 
 WF4 = torch.tensor([-1.0, -0.5, 0.0, 0.5, 1.0])
 BASE = torch.tensor([0.5, 0.4, 0.2, 0.3])

@@ -1,0 +1,93 @@
+# RT-DETRv2-X on full COCO, close to the recipe of the papers (arXiv 2407.17140 and
+# 2304.08069). Not trained yet: no accuracy is claimed.
+#
+# Deviations from the papers:
+# - no pretrained backbone, so its batch normalisation is trained instead of frozen;
+# - one learning rate for the whole model, where the paper trains the pretrained backbone
+#   of this size at 1e-6 (a hundredth of the rate of the other layers);
+# - fixed input size instead of multi-scale training;
+# - the strong augmentations stop for the last epoch, where the paper says the last two;
+# - the papers name the augmentations but not their parameters; those used here are the
+#   ones in common use for the operations of SSD (arXiv 1512.02325), and the image is letterboxed
+#   instead of stretched.
+# The papers state no learning-rate decay, so the rate stays constant after the warm-up.
+#
+# The second paper does not print the sampling points of this size; four per level is the
+# value the first paper prints.
+#
+# Batch size 16 used about 29.9 GB of GPU memory in a short test (32 GB card, without mixed
+# precision), which is close to the limit of the card.
+#
+# Expects COCO in data/coco/ (annotations/, train2017/, val2017/); run from the
+# repository root.
+
+[data]
+train_ann = "data/coco/annotations/instances_train2017.json"
+train_images = "data/coco/train2017"
+val_ann = "data/coco/annotations/instances_val2017.json"
+val_images = "data/coco/val2017"
+input_size = [640, 640]        # [height, width], multiples of 32
+workers = 8
+
+[model]
+family = "rtdetrv2"
+
+[model.params]
+backbone_depth = 101           # ResNet-101
+backbone_variant = "d"         # three-convolution stem, pooled shortcuts, stride on the 3x3; "a" is the original
+backbone_width = 64
+encoder_dim = 384              # width of the encoder; 0 = hidden_dim
+encoder_ffn_dim = 2048         # of the transformer layer of the encoder; 0 = ffn_dim
+hidden_dim = 256
+ffn_dim = 1024
+num_heads = 8
+fusion_blocks = 3
+fusion_expansion = 1.0         # fusion blocks as wide as the rest of the encoder
+num_decoder_layers = 6
+eval_decoder_layers = 0        # decoder layers run in evaluation; 0 = all
+num_queries = 300
+sampling_points = [4, 4, 4]    # per attention head on the levels of stride 8, 16 and 32
+sampling = "bilinear"          # "discrete" exports without a grid-sampling operator
+dn_queries = 200               # denoising queries per image, positive and negative; 0 = off
+dn_label_noise = 0.5
+dn_box_noise = 1.0
+cost_class = 2.0               # weights of the matching cost
+cost_l1 = 5.0
+cost_giou = 2.0
+loss_class = 1.0               # weights of the loss
+loss_l1 = 5.0
+loss_giou = 2.0
+backbone_lr_mult = 1.0         # the only supported value
+photometric = true
+zoom_out = true
+zoom_out_max = 4.0
+iou_crop = true
+iou_crop_prob = 0.8            # probability that the crop step runs at all
+flip_prob = 0.5
+final_epochs = 1               # last epochs: flip and letterbox only
+
+[optim]
+optimizer = "adamw"
+lr = 1e-4                      # rule: 1e-4 * batch_size / 16; change both together
+batch_size = 16
+momentum = 0.9                 # AdamW beta1
+weight_decay = 1e-4
+epochs = 72
+warmup_steps = 2000
+schedule = "constant"
+grad_clip = 0.1
+amp = false                    # mixed precision is untested for this model
+ema = true
+ema_decay = 0.9999
+
+[eval]
+score_thr = 0.001
+nms_iou = 0.65                 # ignored: this model needs no NMS
+max_det = 300                  # the AP can differ from that with 100; state the value with a result
+
+[runtime]
+seed = 0
+device = "cuda"
+log_interval = 50
+eval_interval = 6
+output_dir = "runs/rtdetrv2_x_coco"

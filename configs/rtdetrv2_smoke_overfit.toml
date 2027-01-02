@@ -1,6 +1,6 @@
 # Smoke test: overfit a small RT-DETRv2 on 256 images of val2017 and evaluate on the
 # same images. The resulting AP says nothing about generalisation. Measured on an
-# RTX 5090: AP 0.740, AP50 0.852, AP75 0.808 after 300 epochs, in 5 min 23 s.
+# RTX 5090: AP 0.726, AP50 0.821, AP75 0.780 after 300 epochs, in 7 min 10 s.
 #
 # Expects data/coco/annotations/instances_val2017.json and data/coco/val2017/.
 # To recreate the subset file:

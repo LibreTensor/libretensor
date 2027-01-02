@@ -19,7 +19,7 @@ from libretensor.models.dfine.network import (
     ScalarAffine,
     dist_mlp,
 )
-from libretensor.models.rtdetrv2.network import RepBlock
+from libretensor.models.detr import RepBlock
 
 pytestmark = pytest.mark.usefixtures("one_thread")
 

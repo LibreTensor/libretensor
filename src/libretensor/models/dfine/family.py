@@ -6,7 +6,7 @@ from functools import partial
 from typing import Any
 
 from libretensor.models import validate
-from libretensor.models.dfine.augment import AUG_DEFAULTS, DfineTrainTransform, validate_options
+from libretensor.models.dfine.augment import AUG_DEFAULTS, train_transform, validate_options
 from libretensor.models.dfine.loss import CRITERION_DEFAULTS, DfineCriterion
 from libretensor.models.dfine.network import NETWORK_DEFAULTS, DfineNet
 from libretensor.models.dfine.postprocess import align_queries, dfine_postprocess
@@ -31,7 +31,7 @@ def build(model_cfg: dict[str, Any], num_classes: int) -> Family:
         model=DfineNet(num_classes, cfg),
         criterion=DfineCriterion(num_classes, cfg),
         postprocess=dfine_postprocess,
-        train_transform=partial(DfineTrainTransform, cfg=cfg),
+        train_transform=partial(train_transform, cfg=cfg),
         model_takes_targets=True,
         align_raw=align_queries,
     )

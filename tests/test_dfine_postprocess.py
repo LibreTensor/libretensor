@@ -130,6 +130,17 @@ def test_alignment_does_not_hide_a_changed_value(output, size):
     assert max_diff(reference, aligned) == pytest.approx(size, abs=1e-4)
 
 
+def test_alignment_needs_a_smaller_largest_difference():
+    """The first two queries changed places, but the third differs by as much: the given order is kept."""
+    reference = [torch.zeros(1, 3, 1), torch.tensor([[[0.0, 0, 1, 1], [10, 10, 11, 11], [100, 100, 101, 101]]])]
+    other = [torch.zeros(1, 3, 1), torch.tensor([[[10.0, 10, 11, 11], [0, 0, 1, 1], [110, 110, 111, 111]]])]
+    aligned, moved = align_queries(reference, other)
+    assert moved == 0 and all(a is o for a, o in zip(aligned, other))
+    other[1][0, 2] -= 1.0  # now the exchange lowers the largest difference from 10 to 9
+    aligned, moved = align_queries(reference, other)
+    assert moved == 2 and torch.equal(aligned[1][0, :2], reference[1][0, :2])
+
+
 def test_equal_queries_are_interchangeable():
     """Selected tokens on the border of a large input share one feature and give the same output."""
     reference = outputs()

@@ -27,11 +27,12 @@ def build(model_cfg: dict[str, Any], num_classes: int) -> Family:
             f"backbone_lr_mult must be 1.0 (a separate backbone rate is not supported), got {cfg['backbone_lr_mult']!r}"
         )
     validate_options(cfg)  # fail now: the trainer builds the transform later
+    aug_cfg = {key: cfg[key] for key in AUG_DEFAULTS}
     return Family(
         model=Rtdetrv2Net(num_classes, cfg),
         criterion=Rtdetrv2Criterion(num_classes, cfg),
         postprocess=rtdetrv2_postprocess,
-        train_transform=partial(Rtdetrv2TrainTransform, cfg=cfg),
+        train_transform=partial(Rtdetrv2TrainTransform, cfg=aug_cfg),
         model_takes_targets=True,
         align_raw=align_queries,
     )

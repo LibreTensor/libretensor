@@ -24,10 +24,10 @@ from torch import Tensor, nn
 
 from libretensor.boxes import clip_boxes
 from libretensor.models import validate
+from libretensor.models.detr import MultiHeadAttention, RepBlock, initial_offsets, logit
 from libretensor.models.dfine.denoise import attention_mask, build_denoising
 from libretensor.models.grid import STRIDES
 from libretensor.models.layers import MAX_STRIDE, PRIOR_LOGIT, check_images, upsample
-from libretensor.models.rtdetrv2.network import MultiHeadAttention, RepBlock, initial_offsets, logit
 
 # D-FINE-S values
 NETWORK_DEFAULTS: dict[str, Any] = {

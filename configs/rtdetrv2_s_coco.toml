@@ -1,12 +1,21 @@
 # RT-DETRv2-S on full COCO, close to the recipe of the papers (arXiv 2407.17140 and
-# 2304.08069). This configuration has not been run: no accuracy is claimed.
+# 2304.08069). Not trained yet: no accuracy is claimed.
 #
 # Deviations from the papers:
 # - no pretrained backbone, so its batch normalisation is trained instead of frozen;
 # - fixed input size instead of multi-scale training;
-# - the papers name the augmentations but not their parameters; those used here are
-#   our own choice.
+# - 120 epochs, where the first paper prints 72 for every model;
+# - the strong augmentations stop for the last 3 epochs, where the paper says the last two;
+# - the papers name the augmentations but not their parameters; those used here are the
+#   ones in common use for the operations of SSD (arXiv 1512.02325), and the image is letterboxed
+#   instead of stretched.
 # The papers state no learning-rate decay, so the rate stays constant after the warm-up.
+#
+# The second paper does not print the sampling points of this size; four per level is the
+# value the first paper prints.
+#
+# Batch size 16 used about 12.6 GB of GPU memory in a short test (32 GB card, without mixed
+# precision).
 #
 # Expects COCO in data/coco/ (annotations/, train2017/, val2017/); run from the
 # repository root.
@@ -26,12 +35,15 @@ family = "rtdetrv2"
 backbone_depth = 18            # ResNet-18
 backbone_variant = "d"         # three-convolution stem and pooled shortcuts; "a" is the original
 backbone_width = 64
+encoder_dim = 0                # width of the encoder; 0 = hidden_dim
+encoder_ffn_dim = 0            # of the transformer layer of the encoder; 0 = ffn_dim
 hidden_dim = 256
 ffn_dim = 1024
 num_heads = 8
 fusion_blocks = 3
 fusion_expansion = 0.5
 num_decoder_layers = 3
+eval_decoder_layers = 0        # decoder layers run in evaluation; 0 = all
 num_queries = 300
 sampling_points = [4, 4, 4]    # per attention head on the levels of stride 8, 16 and 32
 sampling = "bilinear"          # "discrete" exports without a grid-sampling operator
@@ -49,8 +61,9 @@ photometric = true
 zoom_out = true
 zoom_out_max = 4.0
 iou_crop = true
+iou_crop_prob = 0.8            # probability that the crop step runs at all
 flip_prob = 0.5
-final_epochs = 2               # last epochs: flip and letterbox only
+final_epochs = 3               # last epochs: flip and letterbox only
 
 [optim]
 optimizer = "adamw"
@@ -58,7 +71,7 @@ lr = 1e-4                      # rule: 1e-4 * batch_size / 16; change both toget
 batch_size = 16
 momentum = 0.9                 # AdamW beta1
 weight_decay = 1e-4
-epochs = 72
+epochs = 120
 warmup_steps = 2000
 schedule = "constant"
 grad_clip = 0.1

@@ -15,7 +15,7 @@ from torch import nn
 from libretensor.cli import main
 from libretensor.config import Config, DataConfig, OptimConfig, config_from_dict, load_config
 from libretensor.inference import Predictor
-from libretensor.models.dfine.augment import AUG_DEFAULTS, DfineTrainTransform
+from libretensor.models.dfine.augment import AUG_DEFAULTS
 from libretensor.models.dfine.loss import CRITERION_DEFAULTS
 from libretensor.models.dfine.network import NETWORK_DEFAULTS, DfineNet, weighting_function
 from libretensor.models.dfine.postprocess import align_queries, dfine_postprocess
@@ -39,7 +39,8 @@ DEFAULTS = {
     "cost_class": 2.0, "cost_l1": 5.0, "cost_giou": 2.0, "loss_class": 1.0, "loss_l1": 5.0, "loss_giou": 2.0,
     "loss_fgl": 0.15, "loss_ddf": 1.5, "distill_temperature": 5.0,
     "backbone_lr_mult": 1.0,
-    "final_epochs": 4, "photometric": True, "zoom_out": True, "zoom_out_max": 4.0, "iou_crop": True, "flip_prob": 0.5,
+    "final_epochs": 4, "photometric": True, "zoom_out": True, "zoom_out_max": 4.0, "iou_crop": True,
+    "iou_crop_prob": 0.8, "flip_prob": 0.5,
 }
 TINY = {
     "encoder_dim": 64, "hidden_dim": 64, "encoder_ffn_dim": 128, "ffn_dim": 128, "num_heads": 4, "gelan_dim": 16,
@@ -78,30 +79,34 @@ def _parameter_count(params, num_classes=80):
 def test_default_of_every_key():
     parts = (NETWORK_DEFAULTS, CRITERION_DEFAULTS, {"backbone_lr_mult": 1.0}, AUG_DEFAULTS)
     assert {k: v for part in parts for k, v in part.items()} == DEFAULTS
-    assert sum(len(part) for part in parts) == len(DEFAULTS) == 36  # no key belongs to two parts
-    # The augmentation is that of the other transformer family with a longer final phase.
-    assert AUG_DEFAULTS == {**rtdetr_augment.AUG_DEFAULTS, "final_epochs": 4}
-    assert rtdetr_augment.AUG_DEFAULTS["final_epochs"] == 2
+    assert sum(len(part) for part in parts) == len(DEFAULTS) == 37  # no key belongs to two parts
+    # The table is this family's own: it is not derived from that of the family whose pipeline it is.
+    assert AUG_DEFAULTS is not rtdetr_augment.AUG_DEFAULTS
+    assert AUG_DEFAULTS == {
+        "final_epochs": 4, "photometric": True, "zoom_out": True, "zoom_out_max": 4.0, "iou_crop": True,
+        "iou_crop_prob": 0.8, "flip_prob": 0.5,
+    }
+    assert rtdetr_augment.AUG_DEFAULTS["final_epochs"] == 3
 
 
 def test_constants_of_the_shared_augmentation():
-    """The steps come from the other transformer family; their fixed numbers as this family trains with them."""
+    """The steps are shared with the other transformer family; their fixed numbers as this family trains with them."""
     assert rtdetr_augment.STEP_PROB == 0.5
-    assert rtdetr_augment.MIN_IOUS == (None, 0.1, 0.3, 0.5, 0.7, 0.9)
+    assert rtdetr_augment.MIN_IOUS == (0.0, 0.1, 0.3, 0.5, 0.7, 0.9, 1.0)
     assert (rtdetr_augment.CROP_SCALE, rtdetr_augment.CROP_ATTEMPTS, rtdetr_augment.MAX_CROP_ASPECT) == (
         (0.3, 1.0), 40, 2.0)
-    assert (rtdetr_augment.BRIGHTNESS, rtdetr_augment.CONTRAST, rtdetr_augment.SATURATION) == (
-        (-32.0, 32.0), (0.5, 1.5), (0.5, 1.5))
+    assert (rtdetr_augment.BRIGHTNESS, rtdetr_augment.CONTRAST, rtdetr_augment.SATURATION, rtdetr_augment.HUE) == (
+        (0.875, 1.125), (0.5, 1.5), (0.5, 1.5), (-0.05, 0.05))
 
 
 @pytest.mark.parametrize(("draw", "zoomed"), [(0.0, True), (0.49, True), (0.5, False), (0.99, False)])
 def test_zoom_out_runs_for_a_draw_below_one_half(monkeypatch, draw, zoomed):
-    draws = iter([draw, 1.0])  # whether to zoom out, then the ratio as a fraction of [1, zoom_out_max]
+    # Whether to zoom out, the ratio as a fraction of [1, zoom_out_max], the position of the image on the canvas.
+    draws = iter([draw, 1.0, 1.0, 1.0])
     monkeypatch.setattr(rtdetr_augment, "uniform", lambda low, high: low + (high - low) * next(draws))
-    monkeypatch.setattr(rtdetr_augment, "randint", lambda count: count - 1)
     params = {"photometric": False, "zoom_out": True, "zoom_out_max": 2.0, "iou_crop": False, "flip_prob": 0.0}
     transform = _build({**TINY, **params}).train_transform(DataConfig(input_size=(64, 64)))
-    assert type(transform) is DfineTrainTransform and transform.strong
+    assert type(transform) is rtdetr_augment.Rtdetrv2TrainTransform and transform.strong
     image = np.full((64, 64, 3), 255, dtype=np.uint8)
     target = {"boxes": torch.tensor([[8.0, 16.0, 40.0, 64.0]]), "labels": torch.tensor([1]), "orig_size": (64, 64)}
     out, new = transform(image, target)
@@ -112,11 +117,15 @@ def test_zoom_out_runs_for_a_draw_below_one_half(monkeypatch, draw, zoomed):
     assert white[34:, 34:].all() and bool(white[:30, :30].any()) is not zoomed
 
 
-@pytest.mark.parametrize(("choice", "cropped"), [(0, False), (1, True), (3, True), (4, False), (5, False)])
+@pytest.mark.parametrize(("choice", "cropped"), [(0, True), (1, True), (3, True), (4, False), (5, False), (6, False)])
 def test_crop_thresholds(monkeypatch, choice, cropped):
-    """A crop of the left 40 columns has IoU 2560 / 3840 = 0.67 with the box: enough for 0.5, not for 0.7."""
-    draws = iter([(40 / 80 - 0.3) / 0.7, 1.0] * 40)  # relative width and height of every attempt
-    picks = iter([choice, *[0, 0] * 40])  # the threshold, then left and top of every attempt
+    """A crop of the left 40 columns has IoU 2560 / 3840 = 0.67 with the box: enough for 0.5, not for 0.7.
+
+    After 40 attempts without success a new threshold is drawn; the last one, 1, ends the step without a crop.
+    """
+    attempt = [(40 / 80 - 0.3) / 0.7, 1.0, 0.0, 0.0]  # relative width and height, then left and top
+    draws = iter([0.79, *attempt * 40])  # first whether the step runs at all: below 0.8
+    picks = iter([choice, 6])  # the thresholds
     monkeypatch.setattr(rtdetr_augment, "uniform", lambda low, high: low + (high - low) * next(draws))
     monkeypatch.setattr(rtdetr_augment, "randint", lambda count: next(picks))
     params = {"photometric": False, "zoom_out": False, "iou_crop": True, "flip_prob": 0.0}
@@ -125,6 +134,19 @@ def test_crop_thresholds(monkeypatch, choice, cropped):
     target = {"boxes": torch.tensor([[0.0, 0.0, 50.0, 64.0]]), "labels": torch.tensor([1]), "orig_size": (80, 80)}
     _, new = transform(image, target)
     assert new["boxes"].tolist() == [[0.0, 0.0, 40.0, 64.0] if cropped else [0.0, 0.0, 50.0, 64.0]]
+
+
+@pytest.mark.parametrize(("draw", "runs"), [(0.0, True), (0.79, True), (0.8, False), (0.99, False)])
+def test_crop_step_runs_with_probability_four_fifths(monkeypatch, draw, runs):
+    draws = iter([draw, (40 / 80 - 0.3) / 0.7, 1.0, 0.0, 0.0])
+    monkeypatch.setattr(rtdetr_augment, "uniform", lambda low, high: low + (high - low) * next(draws))
+    monkeypatch.setattr(rtdetr_augment, "randint", lambda count: 0)  # the threshold 0 accepts the first crop
+    params = {"photometric": False, "zoom_out": False, "iou_crop": True, "flip_prob": 0.0}
+    transform = _build({**TINY, **params}).train_transform(DataConfig(input_size=(80, 80)))
+    assert transform.iou_crop_prob == 0.8
+    target = {"boxes": torch.tensor([[0.0, 0.0, 50.0, 64.0]]), "labels": torch.tensor([1]), "orig_size": (80, 80)}
+    _, new = transform(np.full((80, 80, 3), 255, dtype=np.uint8), target)
+    assert new["boxes"].tolist() == [[0.0, 0.0, 40.0, 64.0] if runs else [0.0, 0.0, 50.0, 64.0]]
 
 
 def test_builder_accepts_all_keys_and_rejects_unknown_ones():
@@ -179,15 +201,17 @@ def test_builder_passes_on_every_criterion_key():
 def test_builder_passes_on_every_augmentation_key():
     params = {
         "final_epochs": 3, "photometric": False, "zoom_out": False, "zoom_out_max": 1.5, "iou_crop": False,
-        "flip_prob": 0.125,
+        "iou_crop_prob": 0.25, "flip_prob": 0.125,
     }
     assert set(params) == set(AUG_DEFAULTS)
     transform = _build({**TINY, **params}).train_transform(DataConfig(input_size=(64, 96)))
-    assert isinstance(transform, DfineTrainTransform)
+    assert type(transform) is rtdetr_augment.Rtdetrv2TrainTransform
     assert transform.input_size == (64, 96) and transform._flip.p == 0.125
     assert {k: getattr(transform, k) for k in params if k != "flip_prob"} == {
         k: v for k, v in params.items() if k != "flip_prob"}
-    assert _build(TINY).train_transform(DataConfig(input_size=(64, 96))).final_epochs == 4
+    default = _build(TINY).train_transform(DataConfig(input_size=(64, 96)))
+    assert (default.final_epochs, default.iou_crop_prob, default.zoom_out_max, default._flip.p) == (4, 0.8, 4.0, 0.5)
+    assert default.photometric and default.zoom_out and default.iou_crop
 
 
 def test_final_phase_of_the_training_transform():
@@ -197,6 +221,22 @@ def test_final_phase_of_the_training_transform():
         transform.on_epoch_start(epoch, 10)
         phases.append(transform.strong)
     assert phases == [True] * 6 + [False] * 4
+
+
+@pytest.mark.parametrize("strong", [True, False])
+def test_boxes_below_one_pixel_are_removed_before_the_letterbox_in_both_phases(strong):
+    """The second box is 0.5 px wide in the image; enlarged four times by the letterbox it would pass the later test."""
+    params = {"photometric": False, "zoom_out": False, "iou_crop": False, "flip_prob": 0.0, "final_epochs": 1}
+    transform = _build({**TINY, **params}).train_transform(DataConfig(input_size=(64, 64)))
+    transform.on_epoch_start(0 if strong else 1, 2)
+    assert transform.strong is strong
+    target = {
+        "boxes": torch.tensor([[2.0, 2.0, 10.0, 10.0], [4.0, 4.0, 4.5, 12.0], [1.0, 1.0, 2.0, 2.0]]),
+        "labels": torch.tensor([0, 1, 2]), "orig_size": (16, 16),
+    }
+    _, new = transform(np.zeros((16, 16, 3), dtype=np.uint8), target)
+    assert new["labels"].tolist() == [0, 2]
+    assert new["boxes"].tolist() == [[8.0, 8.0, 40.0, 40.0], [4.0, 4.0, 8.0, 8.0]]
 
 
 @pytest.mark.parametrize("params", [
@@ -209,6 +249,7 @@ def test_final_phase_of_the_training_transform():
     {"loss_fgl": -0.15}, {"loss_ddf": True}, {"distill_temperature": 0},
     {"backbone_lr_mult": 0.1}, {"backbone_lr_mult": True}, {"backbone_lr_mult": "1.0"},
     {"final_epochs": -1}, {"photometric": 1}, {"zoom_out": "true"}, {"zoom_out_max": 0.5}, {"iou_crop": 0},
+    {"iou_crop_prob": 1.5}, {"iou_crop_prob": -0.1}, {"iou_crop_prob": True}, {"iou_crop_prob": "0.8"},
     {"flip_prob": 2},
 ], ids=str)
 def test_builder_rejects_invalid_values(params):
@@ -326,13 +367,14 @@ def test_training_evaluation_prediction_and_checkpoint(coco_dirs, monkeypatch, c
         calls.append((self.training, None if targets is None else [len(t["labels"]) for t in targets], list(raw)))
         return raw
 
-    class Transform(DfineTrainTransform):
-        def on_epoch_start(self, epoch, total_epochs):
-            super().on_epoch_start(epoch, total_epochs)
-            strong.append(self.strong)
+    on_epoch_start = rtdetr_augment.Rtdetrv2TrainTransform.on_epoch_start
+
+    def record_phase(self, epoch, total_epochs):
+        on_epoch_start(self, epoch, total_epochs)
+        strong.append(self.strong)
 
     monkeypatch.setattr(DfineNet, "forward", record)
-    monkeypatch.setattr("libretensor.models.dfine.family.DfineTrainTransform", Transform)
+    monkeypatch.setattr(rtdetr_augment.Rtdetrv2TrainTransform, "on_epoch_start", record_phase)
     cfg = _run_config(coco_dirs, size=(64, 96), params={"final_epochs": 1})
     summary = train(cfg)
     assert summary["steps"] == 9 and math.isfinite(summary["final_loss"])

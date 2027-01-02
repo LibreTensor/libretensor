@@ -18,7 +18,7 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
-from libretensor.models.rtdetrv2.network import logit
+from libretensor.models.detr import logit
 
 
 class SlotLayout(NamedTuple):
