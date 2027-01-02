@@ -23,7 +23,8 @@ workers = 8
 family = "rtdetrv2"
 
 [model.params]
-backbone_variant = "d"         # ResNet-18 with a three-convolution stem; "a" is the original
+backbone_depth = 18            # ResNet-18
+backbone_variant = "d"         # three-convolution stem and pooled shortcuts; "a" is the original
 backbone_width = 64
 hidden_dim = 256
 ffn_dim = 1024

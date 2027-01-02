@@ -29,7 +29,7 @@ REFERENCE = "rtdetrv2_s_coco.toml"
 SMOKE = "rtdetrv2_smoke_overfit.toml"
 
 DEFAULTS = {
-    "backbone_variant": "d", "backbone_width": 64, "hidden_dim": 256, "ffn_dim": 1024, "num_heads": 8,
+    "backbone_depth": 18, "backbone_variant": "d", "backbone_width": 64, "hidden_dim": 256, "ffn_dim": 1024, "num_heads": 8,
     "fusion_blocks": 3, "fusion_expansion": 0.5, "num_decoder_layers": 3, "num_queries": 300,
     "sampling_points": [4, 4, 4], "sampling": "bilinear",
     "dn_queries": 200, "dn_label_noise": 0.5, "dn_box_noise": 1.0,
@@ -71,7 +71,7 @@ def test_builder_accepts_all_keys_and_rejects_unknown_ones():
 
 def test_builder_passes_on_every_network_key():
     params = {
-        "backbone_variant": "a", "backbone_width": 10, "hidden_dim": 24, "ffn_dim": 20, "num_heads": 6,
+        "backbone_depth": 34, "backbone_variant": "a", "backbone_width": 10, "hidden_dim": 24, "ffn_dim": 20, "num_heads": 6,
         "fusion_blocks": 2, "fusion_expansion": 0.25, "num_decoder_layers": 1, "num_queries": 7,
         "sampling_points": [1, 2, 3], "sampling": "discrete", "dn_queries": 8, "dn_label_noise": 0.25, "dn_box_noise": 0.75,
     }

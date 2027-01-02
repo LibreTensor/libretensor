@@ -26,6 +26,7 @@ from libretensor.models.rtdetrv2.denoise import attention_mask, build_denoising
 
 # RT-DETRv2-S values
 NETWORK_DEFAULTS: dict[str, Any] = {
+    "backbone_depth": 18,
     "backbone_variant": "d",
     "backbone_width": 64,
     "hidden_dim": 256,
@@ -89,6 +90,8 @@ class ConvBN(nn.Sequential):
 class BasicBlock(nn.Module):
     """Two 3x3 convolutions with a shortcut, which is a projection in the down-sampling blocks."""
 
+    expansion = 1  # output channels per inner channel
+
     def __init__(self, c_in: int, c_out: int, stride: int, variant: str) -> None:
         super().__init__()
         self.conv1 = ConvBN(c_in, c_out, 3, stride, nn.ReLU)
@@ -104,15 +107,53 @@ class BasicBlock(nn.Module):
         return F.relu(self.conv2(self.conv1(x)) + self.shortcut(x))
 
 
-class Backbone(nn.Module):
-    """ResNet-18 without classifier; returns the stride 8, 16 and 32 features.
+class Bottleneck(nn.Module):
+    """1x1, 3x3 and 1x1 convolution with a shortcut; the output has four times the inner width ``c_mid``.
 
-    Variant "a" is the original network (arXiv 1512.03385); "d" has a stem of three 3x3
-    convolutions and average pooling in the projection shortcuts (arXiv 1812.01187).
+    The shortcut is a projection where the width or the size of the map changes. A down-sampling
+    block halves the map in the 3x3 convolution in variant "d" (arXiv 1812.01187) and in the first
+    convolution in variant "a".
     """
 
-    def __init__(self, width: int, variant: str) -> None:
+    expansion = 4
+
+    def __init__(self, c_in: int, c_mid: int, stride: int, variant: str) -> None:
         super().__init__()
+        c_out = self.expansion * c_mid
+        first, second = (1, stride) if variant == "d" else (stride, 1)
+        self.conv1 = ConvBN(c_in, c_mid, 1, first, nn.ReLU)
+        self.conv2 = ConvBN(c_mid, c_mid, 3, second, nn.ReLU)
+        self.conv3 = ConvBN(c_mid, c_out, 1)
+        if stride == 1 and c_in == c_out:
+            self.shortcut = nn.Identity()
+        elif stride == 1 or variant != "d":
+            self.shortcut = ConvBN(c_in, c_out, 1, stride)
+        else:
+            self.shortcut = nn.Sequential(nn.AvgPool2d(2, 2), ConvBN(c_in, c_out, 1))
+
+    def forward(self, x: Tensor) -> Tensor:
+        return F.relu(self.conv3(self.conv2(self.conv1(x))) + self.shortcut(x))
+
+
+# depth -> residual block and number of blocks in the four stages (arXiv 1512.03385)
+RESNETS: dict[int, tuple[type[BasicBlock] | type[Bottleneck], tuple[int, int, int, int]]] = {
+    18: (BasicBlock, (2, 2, 2, 2)),
+    34: (BasicBlock, (3, 4, 6, 3)),
+    50: (Bottleneck, (3, 4, 6, 3)),
+}
+
+
+class Backbone(nn.Module):
+    """ResNet-18, 34 or 50 without classifier; returns the stride 8, 16 and 32 features.
+
+    Variant "a" is the original network (arXiv 1512.03385); "d" has a stem of three 3x3
+    convolutions and average pooling in the down-sampling shortcuts (arXiv 1812.01187).
+    ``channels`` holds the widths of the three outputs.
+    """
+
+    def __init__(self, width: int, variant: str, depth: int) -> None:
+        super().__init__()
+        block, counts = RESNETS[depth]
         if variant == "d":
             self.stem = nn.Sequential(
                 ConvBN(3, width // 2, 3, 2, nn.ReLU),
@@ -122,14 +163,22 @@ class Backbone(nn.Module):
         else:
             self.stem = ConvBN(3, width, 7, 2, nn.ReLU)
         self.pool = nn.MaxPool2d(3, 2, padding=1)
-        self.stage1 = self._stage(width, width, 1, variant)
-        self.stage2 = self._stage(width, 2 * width, 2, variant)
-        self.stage3 = self._stage(2 * width, 4 * width, 2, variant)
-        self.stage4 = self._stage(4 * width, 8 * width, 2, variant)
+        outputs = [width * block.expansion * 2**k for k in range(4)]
+        self.stage1 = self._stage(block, width, width, counts[0], 1, variant)
+        self.stage2 = self._stage(block, outputs[0], 2 * width, counts[1], 2, variant)
+        self.stage3 = self._stage(block, outputs[1], 4 * width, counts[2], 2, variant)
+        self.stage4 = self._stage(block, outputs[2], 8 * width, counts[3], 2, variant)
+        self.channels = (outputs[1], outputs[2], outputs[3])
 
     @staticmethod
-    def _stage(c_in: int, c_out: int, stride: int, variant: str) -> nn.Sequential:
-        return nn.Sequential(BasicBlock(c_in, c_out, stride, variant), BasicBlock(c_out, c_out, 1, variant))
+    def _stage(
+        block: type[BasicBlock] | type[Bottleneck], c_in: int, width: int, count: int, stride: int, variant: str
+    ) -> nn.Sequential:
+        """``count`` blocks of inner width ``width``; the first one takes ``c_in`` channels and the stride."""
+        c_out = width * block.expansion
+        return nn.Sequential(
+            block(c_in, width, stride, variant), *(block(c_out, width, 1, variant) for _ in range(count - 1))
+        )
 
     def forward(self, images: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         s3 = self.stage2(self.stage1(self.pool(self.stem(images))))
@@ -151,7 +200,10 @@ class RepBlock(nn.Module):
 
 
 class Fusion(nn.Module):
-    """Fuses the propagated and the lateral map, each with ``dim`` channels, into one."""
+    """Fuses the propagated and the lateral map, each with ``dim`` channels, into one.
+
+    The closing convolution exists only where the inner width ``hidden`` differs from ``dim``.
+    """
 
     def __init__(self, dim: int, hidden: int, blocks: int) -> None:
         super().__init__()
@@ -423,6 +475,8 @@ def init_parameters(net: Rtdetrv2Net) -> None:
             nn.init.normal_(module.weight, std=math.sqrt(2 / (module.kernel_size[0] ** 2 * module.out_channels)))
         elif isinstance(module, BasicBlock):
             nn.init.zeros_(module.conv2.norm.weight)  # the block starts as its shortcut (arXiv 1812.01187)
+        elif isinstance(module, Bottleneck):
+            nn.init.zeros_(module.conv3.norm.weight)
     for module in net.encoder.modules():
         if isinstance(module, nn.Conv2d):
             bound = 1 / math.sqrt(module.in_channels * module.kernel_size[0] ** 2)
@@ -439,6 +493,9 @@ def init_parameters(net: Rtdetrv2Net) -> None:
 
 
 def _check_params(cfg: dict[str, Any]) -> None:
+    depth = cfg["backbone_depth"]
+    if isinstance(depth, bool) or not isinstance(depth, int) or depth not in RESNETS:
+        raise ValueError(f"backbone_depth must be one of {', '.join(map(str, RESNETS))}, got {depth!r}")
     validate.choice("backbone_variant", cfg["backbone_variant"], ("d", "a"))
     if validate.integer("backbone_width", cfg["backbone_width"], minimum=8) % 2:
         raise ValueError(f"backbone_width must be even, got {cfg['backbone_width']}")
@@ -499,10 +556,8 @@ class Rtdetrv2Net(nn.Module):
         self.dn_queries = cfg["dn_queries"]
         self.dn_label_noise = cfg["dn_label_noise"]
         self.dn_box_noise = cfg["dn_box_noise"]
-        self.backbone = Backbone(width, cfg["backbone_variant"])
-        self.encoder = HybridEncoder(
-            (2 * width, 4 * width, 8 * width), dim, ffn_dim, heads, fusion_width, cfg["fusion_blocks"]
-        )
+        self.backbone = Backbone(width, cfg["backbone_variant"], cfg["backbone_depth"])
+        self.encoder = HybridEncoder(self.backbone.channels, dim, ffn_dim, heads, fusion_width, cfg["fusion_blocks"])
         self.selection = QuerySelection(dim, num_classes)
         self.label_table = nn.Embedding(num_classes, dim)  # content of the denoising queries
         self.decoder = Decoder(

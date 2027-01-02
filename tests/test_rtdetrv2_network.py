@@ -89,7 +89,7 @@ def images() -> Tensor:
 
 def test_network_defaults():
     assert NETWORK_DEFAULTS == {
-        "backbone_variant": "d", "backbone_width": 64, "hidden_dim": 256, "ffn_dim": 1024, "num_heads": 8,
+        "backbone_depth": 18, "backbone_variant": "d", "backbone_width": 64, "hidden_dim": 256, "ffn_dim": 1024, "num_heads": 8,
         "fusion_blocks": 3, "fusion_expansion": 0.5, "num_decoder_layers": 3, "num_queries": 300,
         "sampling_points": [4, 4, 4], "sampling": "bilinear",
         "dn_queries": 200, "dn_label_noise": 0.5, "dn_box_noise": 1.0,
