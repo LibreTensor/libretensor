@@ -10,7 +10,7 @@ checkpoint format may still change.
 |---|---|---|
 | YOLOX | [arXiv 2107.08430](https://arxiv.org/abs/2107.08430) | implemented (S, M, L, X) |
 | RTMDet | [arXiv 2212.07784](https://arxiv.org/abs/2212.07784) | implemented (Tiny, S, M, L, X; boxes only) |
-| RT-DETRv2 | [arXiv 2407.17140](https://arxiv.org/abs/2407.17140) | implemented (S, M, L) |
+| RT-DETRv2 | [arXiv 2407.17140](https://arxiv.org/abs/2407.17140) | implemented (S, M, M*, L, X) |
 | D-FINE | [arXiv 2410.13842](https://arxiv.org/abs/2410.13842) | implemented (N, S, M, L, X) |
 
 ## Install
@@ -55,9 +55,9 @@ those of the run.
 
 The `configs/*_coco.toml` files are full-COCO recipes that follow the papers
 where the papers are specific, one for each size in the table above. None of
-them has been trained to the end. The sizes other than YOLOX-S, RTMDet-Tiny
-and RT-DETRv2-S have only been checked to build with the expected number of
-parameters, to train for a few epochs on a small subset and to export; the
+them has been trained to the end. The sizes other than YOLOX-S and RTMDet-Tiny
+have only been checked to build with the expected number of parameters, to
+train for a few epochs on a small subset and to export; the
 larger YOLOX and RTMDet sizes and D-FINE-M, L and X need a smaller batch size
 to fit a 32 GB GPU, which their configs set; the header of each of these
 configs gives the memory measured.
@@ -79,8 +79,8 @@ All models train from random initialisation, and the evidence so far is thin:
   pipeline works and nothing more.
 - A 40-epoch run on 4,000 COCO training images reached AP 0.06 (YOLOX-S) and
   0.05 (RTMDet-Tiny) on 500 validation images.
-- For RT-DETRv2 the smoke config is the only run on COCO images so far; there
-  is no measurement on images it was not trained on.
+- For RT-DETRv2 the smoke config is the only run with a meaningful result so
+  far; there is no measurement on images it was not trained on.
 - The D-FINE smoke config reached AP 0.57 on its 256 training images after
   300 epochs, still rising. There is no measurement on images it was not
   trained on either.
@@ -89,6 +89,8 @@ Nobody has reproduced the accuracy reported in the papers with this code, so
 do not assume it. There are no benchmark numbers and no released weights.
 
 Known gaps: single GPU only, fixed input size during training.
+RT-DETRv2 checkpoints written before its network was revised cannot be loaded;
+loading one fails with a message that says so.
 The ONNX export is experimental: for YOLOX and RTMDet it contains the network
 without box decoding and NMS; for RT-DETRv2 and D-FINE, which need no NMS, it
 contains class logits and boxes in input pixels. The order of its queries
