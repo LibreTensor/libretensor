@@ -51,7 +51,8 @@ def test_criterion_and_augmentation_switch_in_the_same_epoch(params):
 
 
 @pytest.mark.parametrize("name, parameters, lr_factor", [
-    ("yolox_s_coco.toml", 8_965_663, 1), (SMOKE, 2_255_759, 4),
+    ("yolox_s_coco.toml", 8_965_663, 1), ("yolox_m_coco.toml", 25_322_607, 1),
+    ("yolox_l_coco.toml", 54_203_711, 1), ("yolox_x_coco.toml", 99_064_975, 1), (SMOKE, 2_255_759, 4),
 ])
 def test_configs_are_consistent_and_build(name, parameters, lr_factor):
     cfg = load_config(CONFIG_DIR / name)
@@ -65,9 +66,32 @@ def test_configs_are_consistent_and_build(name, parameters, lr_factor):
     assert sum(p.numel() for p in family.model.parameters()) == parameters
 
 
-def test_reference_config_schedule():
-    cfg = load_config(CONFIG_DIR / "yolox_s_coco.toml")
+def test_every_config_is_checked():
+    assert {p.name for p in CONFIG_DIR.glob("yolox*.toml")} == {
+        SMOKE, *(f"yolox_{size}_coco.toml" for size in "smlx")}
+
+
+@pytest.mark.parametrize("size", "smlx")
+def test_full_recipes_differ_only_in_what_the_paper_changes_with_the_size(size):
+    cfg = load_config(CONFIG_DIR / f"yolox_{size}_coco.toml")
     assert cfg.data.input_size == (640, 640) and cfg.data.train_subset is None
+    small = size == "s"
+    assert cfg.model.params["mosaic_scale"] == ([0.5, 1.5] if small else [0.1, 2.0])
+    assert cfg.model.params["mixup"] is (not small)
+    assert cfg.runtime.output_dir == f"runs/yolox_{size}_coco"
+
+    reference = load_config(CONFIG_DIR / "yolox_s_coco.toml")
+    by_size = {"depth_factor", "width_factor", "mosaic_scale", "mixup"}
+    assert {k: v for k, v in cfg.model.params.items() if k not in by_size} == {
+        k: v for k, v in reference.model.params.items() if k not in by_size}
+    batch_size = {"l": 32, "x": 32}.get(size, 64)  # the largest of 64, 32, 16 that fit a 32 GB GPU
+    assert cfg.optim == dataclasses.replace(reference.optim, batch_size=batch_size, lr=0.01 * batch_size / 64)
+    assert cfg.eval == reference.eval
+    assert cfg.data == reference.data
+    assert cfg.runtime == dataclasses.replace(reference.runtime, output_dir=cfg.runtime.output_dir)
+    assert (cfg.optim.optimizer, cfg.optim.weight_decay, cfg.optim.momentum) == ("sgd", 5e-4, 0.9)
+    assert cfg.optim.ema and cfg.optim.ema_decay == 0.9998 and cfg.optim.amp
+    assert cfg.model.params["flip_prob"] == 0.5
     assert (cfg.optim.epochs, cfg.optim.warmup_epochs, cfg.optim.final_constant_epochs) == (300, 5, 15)
 
 

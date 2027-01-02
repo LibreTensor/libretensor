@@ -1,0 +1,60 @@
+# YOLOX-X on full COCO, close to the recipe of the paper (arXiv 2107.08430) but with
+# a fixed input size instead of multi-scale training. Not trained yet: no accuracy
+# is claimed.
+#
+# Batch size 32, not the 64 of the S config: 64 did not fit in 32 GB of GPU memory
+# in a short test (whole card, mixed precision); 32 used about 29.1 GB.
+#
+# Expects COCO in data/coco/ (annotations/, train2017/, val2017/); run from the
+# repository root.
+
+[data]
+train_ann = "data/coco/annotations/instances_train2017.json"
+train_images = "data/coco/train2017"
+val_ann = "data/coco/annotations/instances_val2017.json"
+val_images = "data/coco/val2017"
+input_size = [640, 640]        # [height, width], multiples of 32
+workers = 8
+
+[model]
+family = "yolox"
+
+[model.params]
+depth_factor = 1.33
+width_factor = 1.25
+box_loss = "iou"
+mosaic = true
+mosaic_scale = [0.1, 2.0]      # paper range for M and larger; [0.5, 1.5] for S
+mixup = true                   # paper: on for M and larger
+color_jitter = true
+flip_prob = 0.5
+final_epochs = 15              # last epochs: no mosaic/mixup, L1 term on
+
+[optim]
+optimizer = "sgd"
+lr = 0.005                     # rule: 0.01 * batch_size / 64; change both together
+batch_size = 32
+momentum = 0.9
+nesterov = false
+weight_decay = 5e-4
+epochs = 300
+warmup_epochs = 5
+schedule = "cosine"
+min_lr_ratio = 0.05
+final_constant_epochs = 15     # keep equal to model.params.final_epochs
+grad_clip = 0.0
+amp = true
+ema = true
+ema_decay = 0.9998
+
+[eval]
+score_thr = 0.001
+nms_iou = 0.65
+max_det = 100
+
+[runtime]
+seed = 0
+device = "cuda"
+log_interval = 50
+eval_interval = 10
+output_dir = "runs/yolox_x_coco"
