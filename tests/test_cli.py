@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 
 import pytest
 import torch
@@ -122,6 +123,9 @@ def test_exported_onnx_model_matches_pytorch(checkpoint, tmp_path, capsys):
     report = json.loads(capsys.readouterr().out)
     assert out.exists() and report["input_shape"] == [1, 3, 64, 64]
     assert report["output_shapes"] == [[1, 4, 8]] and report["max_abs_diff"] < 1e-3
+    assert report["output_max_abs_diff"] == [report["max_abs_diff"]]
+    [largest] = report["output_max_abs"]
+    assert 0 < largest < 1e3 and export.parity_failures(report, 1e-3) == []
     assert "reordered_rows" not in report  # only for families that align their outputs
 
 
@@ -161,3 +165,80 @@ def test_export_exit_code_follows_the_tolerance(monkeypatch, capsys, difference,
     captured = capsys.readouterr()
     assert "max_abs_diff" in captured.out
     assert ("parity check failed" in captured.err) == bool(code)
+
+
+def _report(differences, largest):
+    return {"path": "x.onnx", "max_abs_diff": max(differences), "output_max_abs_diff": differences,
+            "output_max_abs": largest}
+
+
+@pytest.mark.parametrize(
+    "differences, largest, tolerance, failed",
+    [
+        # Scores and boxes in pixels: the boxes may differ by 1e-3 + 1e-5 * 640 = 7.4e-3.
+        ([5e-5, 3.7e-3], [1.0, 640.0], 1e-3, []),
+        ([5e-5, 7.3e-3], [1.0, 640.0], 1e-3, []),
+        ([5e-5, 7.5e-3], [1.0, 640.0], 1e-3, [1]),
+        ([5e-5, 0.5], [1.0, 640.0], 1e-3, [1]),
+        # Every output has its own limit: what the boxes may differ by is too much for the scores.
+        ([3.7e-3, 3.7e-3], [1.0, 640.0], 1e-3, [0]),
+        ([3.7e-3, 3.7e-3], [640.0, 1.0], 1e-3, [1]),
+        # Small values: the absolute part decides, as it did before there was a relative one.
+        ([9e-4], [1.0], 1e-3, []),
+        ([1.0e-3], [0.0], 1e-3, []),
+        ([1.02e-3], [1.0], 1e-3, [0]),
+        ([2e-3], [10.0], 1e-3, [0]),
+        ([2e-3], [10.0], 0.01, []),
+        ([1e-5], [0.05], 1e-6, [0]),
+        ([2e-7, 2e-6], [0.05, 0.05], 1e-6, [1]),
+        # What is not a number fails, and an infinite value allows no more than a small one.
+        ([float("nan"), 0.0], [1.0, 1.0], 1e-3, [0]),
+        ([float("inf")], [float("inf")], 1e-3, [0]),
+        ([0.0], [float("inf")], 1e-3, []),
+        ([], [], 1e-3, []),
+    ],
+)
+def test_parity_is_judged_per_output_relative_to_its_largest_value(differences, largest, tolerance, failed):
+    failures = export.parity_failures({"max_abs_diff": 0.0, "output_max_abs_diff": differences,
+                                       "output_max_abs": largest}, tolerance)
+    assert [index for index, _, _ in failures] == failed
+    for index, difference, allowed in failures:
+        assert difference == differences[index] or math.isnan(difference)
+        scale = largest[index] if math.isfinite(largest[index]) else 0.0
+        assert allowed == pytest.approx(tolerance + 1e-5 * scale, rel=1e-12)
+    assert export.RELATIVE_TOLERANCE == 1e-5
+
+
+def test_parity_of_a_report_without_values_per_output():
+    assert export.parity_failures({"max_abs_diff": 9e-4}, 1e-3) == []
+    assert export.parity_failures({"max_abs_diff": 2e-3}, 1e-3) == [(0, 2e-3, 1e-3)]
+
+
+@pytest.mark.parametrize(
+    "differences, options, code",
+    [([5e-5, 3.7e-3], [], 0), ([5e-5, 0.5], [], 1), ([3.7e-3, 3.7e-3], [], 1),
+     ([3.7e-3, 3.7e-3], ["--tolerance", "0.01"], 0), ([5e-5, 3.7e-3], ["--tolerance", "1e-5"], 1),
+     ([5e-5, 3.7e-3], ["--tolerance", "1e-4"], 0)],
+)
+def test_export_exit_code_follows_the_tolerance_of_every_output(monkeypatch, capsys, differences, options, code):
+    monkeypatch.setattr("libretensor.export.export_onnx", lambda *_: _report(differences, [1.0, 640.0]))
+    assert main(["export-onnx", "--checkpoint", "x.pt", "--out", "x.onnx", *options]) == code
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["max_abs_diff"] == max(differences)  # reported as before
+    assert ("parity check failed" in captured.err) == bool(code)
+
+
+def test_export_failure_names_the_outputs_and_their_tolerances(monkeypatch, capsys):
+    monkeypatch.setattr("libretensor.export.export_onnx", lambda *_: _report([5e-5, 0.5], [1.0, 640.0]))
+    assert main(["export-onnx", "--checkpoint", "x.pt", "--out", "x.onnx"]) == 1
+    message = capsys.readouterr().err
+    assert "max_abs_diff 0.5 exceeds the tolerance 0.001 + 1e-05 * the largest value of an output" in message
+    assert "output_1 differs by 0.5 (tolerance 0.0074)" in message and "output_0" not in message
+    assert "do not use x.onnx" in message
+
+
+def test_export_help_states_the_rule(capsys):
+    with pytest.raises(SystemExit):
+        main(["export-onnx", "--help"])
+    text = " ".join(capsys.readouterr().out.split())
+    assert "1e-5 times the largest absolute value of that output (default 0.001)" in text

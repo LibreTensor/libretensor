@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,8 @@ from torch import Tensor, nn
 
 from libretensor.inference import checkpoint_config
 from libretensor.training.checkpoint import load_checkpoint
+
+RELATIVE_TOLERANCE = 1e-5  # of the largest absolute value of an output: float32 rounding grows with the values
 
 
 def flatten_outputs(raw: Any) -> list[Tensor]:
@@ -35,10 +38,11 @@ class _FlatOutputs(nn.Module):
 def export_onnx(checkpoint_path: str | Path, out_path: str | Path) -> dict[str, Any]:
     """Export with batch size 1 and compare onnxruntime against PyTorch on one random input.
 
-    Returns ``{"path", "input_shape", "output_shapes", "max_abs_diff"}``; judging
-    the difference is left to the caller. For a family with ``align_raw`` the
-    outputs are aligned first and ``"reordered_rows"`` holds the number of
-    entries that changed place. Needs the ``onnx`` extra.
+    Returns ``{"path", "input_shape", "output_shapes", "max_abs_diff", "output_max_abs_diff",
+    "output_max_abs"}``; the last two hold, per output, the largest difference and the largest
+    absolute value that PyTorch gives. Judging the differences is left to the caller, see
+    :func:`parity_failures`. For a family with ``align_raw`` the outputs are aligned first and
+    ``"reordered_rows"`` holds the number of entries that changed place. Needs the ``onnx`` extra.
     """
     import onnx  # noqa: F401  (torch.onnx.export needs it)
     import onnxruntime
@@ -67,5 +71,28 @@ def export_onnx(checkpoint_path: str | Path, out_path: str | Path) -> dict[str, 
         "input_shape": list(example.shape),
         "output_shapes": [list(e.shape) for e in expected],
         "max_abs_diff": max_abs_diff,
+        "output_max_abs_diff": [_largest(d) for d in differences],
+        "output_max_abs": [_largest(e.double().abs().flatten()) for e in expected],
         **alignment,
     }
+
+
+def _largest(values: Tensor) -> float:
+    return float(values.max()) if values.numel() else 0.0
+
+
+def parity_failures(report: dict[str, Any], tolerance: float) -> list[tuple[int, float, float]]:
+    """Outputs of a report of :func:`export_onnx` that differ too much, as ``(index, difference, tolerance)``.
+
+    An output may differ by ``tolerance + RELATIVE_TOLERANCE * (its largest absolute value in
+    PyTorch)``: boxes in pixels round more coarsely than scores. A difference that is not a
+    number fails. A report without the values per output is judged as one output of small values.
+    """
+    differences = report.get("output_max_abs_diff", [report["max_abs_diff"]])
+    scales = report.get("output_max_abs", [0.0] * len(differences))
+    failures = []
+    for index, (difference, scale) in enumerate(zip(differences, scales, strict=True)):
+        allowed = tolerance + RELATIVE_TOLERANCE * scale if math.isfinite(scale) else tolerance
+        if not difference <= allowed:  # also true for NaN
+            failures.append((index, difference, allowed))
+    return failures

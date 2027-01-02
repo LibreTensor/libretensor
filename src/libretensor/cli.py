@@ -48,7 +48,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--checkpoint", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--tolerance", type=float, default=1e-3,
-                   help="fail if onnxruntime and PyTorch differ by more than this (absolute, default %(default)s)")
+                   help="fail if an output of onnxruntime and of PyTorch differs by more than this plus 1e-5 times "
+                        "the largest absolute value of that output (default %(default)s)")
     return parser
 
 
@@ -133,20 +134,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(text)
 
     elif args.command == "export-onnx":
-        from libretensor.export import export_onnx
+        from libretensor import export
 
-        report = export_onnx(args.checkpoint, args.out)
+        report = export.export_onnx(args.checkpoint, args.out)
         print(json.dumps(report, indent=2))
-        if not report["max_abs_diff"] <= args.tolerance:  # also true for NaN
+        failures = export.parity_failures(report, args.tolerance)
+        if failures:
             hint = ""
             if "reordered_rows" in report:
                 hint = (
                     "\nThis model selects its best candidates: a near-tie at the limit of that selection can make the "
                     "two runtimes pick different ones, which fails this check as well."
                 )
+            outputs = ", ".join(f"output_{i} differs by {d:g} (tolerance {t:g})" for i, d, t in failures)
             print(
                 f"error: ONNX parity check failed: max_abs_diff {report['max_abs_diff']:g} exceeds the tolerance "
-                f"{args.tolerance:g}; do not use {report['path']}{hint}",
+                f"{args.tolerance:g} + {export.RELATIVE_TOLERANCE:g} * the largest value of an output: {outputs}; "
+                f"do not use {report['path']}{hint}",
                 file=sys.stderr,
             )
             return 1
