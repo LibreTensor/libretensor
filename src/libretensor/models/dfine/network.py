@@ -62,6 +62,10 @@ QUALITY_HIDDEN = 64
 VALID_LOW, VALID_HIGH = 1, 99  # an anchor is valid if its values lie strictly between these, in hundredths
 CONSTANT_TOLERANCE = 1e-2  # relative, of the two stored constants of the weighting function when loading
 
+# Activation of the decoder side: the feed-forward networks of the decoder layers, the quality heads, the positional
+# MLP and the box and distribution heads. ReLU is D-FINE's; SiLU is what DEIM (arXiv 2412.04234) trains it with.
+DECODER_ACTIVATIONS: dict[str, type[nn.Module]] = {"relu": nn.ReLU, "silu": nn.SiLU}
+
 LevelSizes = list[tuple[int, int]]  # (rows, columns) per level
 
 
@@ -345,14 +349,14 @@ def feed_forward(dim: int, hidden: int, act: type[nn.Module] = nn.ReLU) -> nn.Se
     return nn.Sequential(nn.Linear(dim, hidden), act(), nn.Linear(hidden, dim))
 
 
-def mlp3(dim: int, out: int) -> nn.Sequential:
-    """Three linear maps, the first two of width ``dim`` and each followed by a ReLU."""
-    return nn.Sequential(nn.Linear(dim, dim), nn.ReLU(), nn.Linear(dim, dim), nn.ReLU(), nn.Linear(dim, out))
+def mlp3(dim: int, out: int, act: type[nn.Module] = nn.ReLU) -> nn.Sequential:
+    """Three linear maps, the first two of width ``dim`` and each followed by an activation."""
+    return nn.Sequential(nn.Linear(dim, dim), act(), nn.Linear(dim, dim), act(), nn.Linear(dim, out))
 
 
-def box_mlp(dim: int) -> nn.Sequential:
+def box_mlp(dim: int, act: type[nn.Module] = nn.ReLU) -> nn.Sequential:
     """Three-layer perceptron that predicts the four box values."""
-    return mlp3(dim, 4)
+    return mlp3(dim, 4, act)
 
 
 class EncoderLayer(nn.Module):
@@ -435,12 +439,12 @@ class QuerySelection(nn.Module):
     selected its box is ``(1, 1, 1, 1)`` and passes no gradient to the box head.
     """
 
-    def __init__(self, dim: int, num_classes: int) -> None:
+    def __init__(self, dim: int, num_classes: int, act: type[nn.Module] = nn.ReLU) -> None:
         super().__init__()
         self.project = nn.Linear(dim, dim)
         self.norm = nn.LayerNorm(dim)
         self.cls_head = nn.Linear(dim, num_classes)
-        self.box_head = box_mlp(dim)
+        self.box_head = box_mlp(dim, act)
 
     def forward(self, memory: Tensor, anchors: Tensor, valid: Tensor, count: int) -> Selection:
         features = self.norm(self.project(memory * valid[:, None].to(memory.dtype)))
@@ -528,14 +532,17 @@ class Gate(nn.Module):
 class DecoderLayer(nn.Module):
     """Self-attention, deformable cross-attention joined through a gate, feed-forward network; post-norm."""
 
-    def __init__(self, dim: int, ffn_dim: int, num_heads: int, points: tuple[int, ...], sampling: str) -> None:
+    def __init__(
+        self, dim: int, ffn_dim: int, num_heads: int, points: tuple[int, ...], sampling: str,
+        act: type[nn.Module] = nn.ReLU,
+    ) -> None:
         super().__init__()
         self.self_attention = MultiHeadAttention(dim, num_heads)
         self.norm1 = nn.LayerNorm(dim)
         self.cross_attention = DeformableAttention(dim, num_heads, points, sampling)
         self.gate = Gate(dim)
         self.norm2 = nn.LayerNorm(dim)
-        self.ffn = feed_forward(dim, ffn_dim)
+        self.ffn = feed_forward(dim, ffn_dim, act)
         self.norm3 = nn.LayerNorm(dim)
 
     def forward(
@@ -550,8 +557,8 @@ class DecoderLayer(nn.Module):
 class QualityHead(nn.Sequential):
     """One scalar per query from the sharpness of its four edge distributions; it is added to all class logits."""
 
-    def __init__(self) -> None:
-        super().__init__(nn.Linear(4 * (QUALITY_TOP + 1), QUALITY_HIDDEN), nn.ReLU(), nn.Linear(QUALITY_HIDDEN, 1))
+    def __init__(self, act: type[nn.Module] = nn.ReLU) -> None:
+        super().__init__(nn.Linear(4 * (QUALITY_TOP + 1), QUALITY_HIDDEN), act(), nn.Linear(QUALITY_HIDDEN, 1))
 
     @staticmethod
     def features(dist_logits: Tensor) -> Tensor:
@@ -563,9 +570,9 @@ class QualityHead(nn.Sequential):
         return super().forward(self.features(dist_logits))
 
 
-def dist_mlp(dim: int, bins: int) -> nn.Sequential:
+def dist_mlp(dim: int, bins: int, act: type[nn.Module] = nn.ReLU) -> nn.Sequential:
     """Three-layer perceptron that predicts the ``bins + 1`` logits of each of the four edges."""
-    return mlp3(dim, 4 * (bins + 1))
+    return mlp3(dim, 4 * (bins + 1), act)
 
 
 class DecoderOutput(NamedTuple):
@@ -597,16 +604,17 @@ class Decoder(nn.Module):
         sampling: str,
         num_classes: int,
         bins: int,
+        act: type[nn.Module] = nn.ReLU,
     ) -> None:
         super().__init__()
-        self.pos_mlp = nn.Sequential(nn.Linear(4, 2 * dim), nn.ReLU(), nn.Linear(2 * dim, dim))  # no output activation
+        self.pos_mlp = nn.Sequential(nn.Linear(4, 2 * dim), act(), nn.Linear(2 * dim, dim))  # no output activation
         self.layers = nn.ModuleList(
-            DecoderLayer(dim, ffn_dim, num_heads, points, sampling) for _ in range(num_layers)
+            DecoderLayer(dim, ffn_dim, num_heads, points, sampling, act) for _ in range(num_layers)
         )
         self.cls_heads = nn.ModuleList(nn.Linear(dim, num_classes) for _ in range(num_layers))
-        self.dist_heads = nn.ModuleList(dist_mlp(dim, bins) for _ in range(num_layers))
-        self.quality_heads = nn.ModuleList(QualityHead() for _ in range(num_layers))
-        self.box_head = box_mlp(dim)
+        self.dist_heads = nn.ModuleList(dist_mlp(dim, bins, act) for _ in range(num_layers))
+        self.quality_heads = nn.ModuleList(QualityHead(act) for _ in range(num_layers))
+        self.box_head = box_mlp(dim, act)
 
     def forward(
         self,
@@ -773,13 +781,20 @@ class DfineNet(nn.Module):
     ``fdr_scale`` are copies of two configuration values that are stored with the weights,
     never trained and never read; loading a state checks them against the configuration.
     Row ``C`` of ``label_table`` is the content of padding slots and stays zero.
+
+    ``decoder_activation`` is not a configuration key of this family: "relu" is D-FINE, and "silu"
+    is for a family that trains this network as DEIM does (:data:`DECODER_ACTIVATIONS`). It changes
+    no parameter, no name and no initial value.
     """
 
-    def __init__(self, num_classes: int, cfg: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self, num_classes: int, cfg: dict[str, Any] | None = None, decoder_activation: str = "relu"
+    ) -> None:
         super().__init__()
         cfg = {**NETWORK_DEFAULTS, **(cfg or {})}
         validate.integer("num_classes", num_classes, minimum=1)
         _check_params(cfg)
+        act = DECODER_ACTIVATIONS[validate.choice("decoder_activation", decoder_activation, tuple(DECODER_ACTIVATIONS))]
         dim, encoder_dim, heads = cfg["hidden_dim"], cfg["encoder_dim"], cfg["num_heads"]
         self.num_classes = num_classes
         self.num_queries = cfg["num_queries"]
@@ -796,12 +811,12 @@ class DfineNet(nn.Module):
         self.dec_proj = nn.ModuleList(
             ConvBN(encoder_dim, dim, 1) for _ in range(self.feature_levels if encoder_dim != dim else 0)
         )
-        self.selection = QuerySelection(dim, num_classes)
+        self.selection = QuerySelection(dim, num_classes, act)
         # Content of the denoising queries; the last row is that of padding slots.
         self.label_table = nn.Embedding(num_classes + 1, dim, padding_idx=num_classes)
         self.decoder = Decoder(
             dim, cfg["ffn_dim"], heads, cfg["num_decoder_layers"], tuple(cfg["sampling_points"]), cfg["sampling"],
-            num_classes, cfg["fdr_bins"],
+            num_classes, cfg["fdr_bins"], act,
         )
         self.fdr_a = nn.Parameter(torch.tensor([float(cfg["fdr_a"])]), requires_grad=False)
         self.fdr_scale = nn.Parameter(torch.tensor([1 / cfg["fdr_c"]]), requires_grad=False)

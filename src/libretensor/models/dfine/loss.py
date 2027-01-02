@@ -28,6 +28,8 @@ from libretensor.models.dfine.network import NETWORK_DEFAULTS, check_fdr, weight
 
 VFL_ALPHA = 0.75
 VFL_GAMMA = 2.0
+CLASS_LOSSES = ("vfl", "mal")  # varifocal, or the matchability-aware loss of DEIM (arXiv 2412.04234)
+MAL_GAMMA = 1.5
 SIZE_GUARD = 1e-16  # divided by fdr_c, added to the size of the initial box before it divides
 
 CRITERION_DEFAULTS: dict[str, Any] = {
@@ -62,6 +64,16 @@ def varifocal_loss(logits: Tensor, target: Tensor, positive: Tensor) -> Tensor:
     """
     weight = torch.where(positive, target, VFL_ALPHA * logits.detach().sigmoid() ** VFL_GAMMA)
     return weight * binary_cross_entropy_with_logits(logits, target, reduction="none")
+
+
+def matchability_loss(logits: Tensor, iou: Tensor, positive: Tensor, gamma: float) -> Tensor:
+    """BCE per element against ``iou^gamma`` (DEIM, arXiv 2412.04234); weight 1 where ``positive``, else ``p^gamma``.
+
+    ``iou`` is 0 where not ``positive``. Neither the weight nor the target carries gradient. A
+    positive element with IoU 0 has the full weight and the target 0.
+    """
+    weight = torch.where(positive, torch.ones_like(iou), logits.detach().sigmoid() ** gamma)
+    return weight * binary_cross_entropy_with_logits(logits, iou.detach() ** gamma, reduction="none")
 
 
 def fgl_targets(base: Tensor, gt_corners: Tensor, table: Tensor, guard: float) -> tuple[Tensor, Tensor]:
@@ -133,10 +145,18 @@ class DfineCriterion(nn.Module):
     without pairs.
 
     Only the :data:`CRITERION_DEFAULTS` keys of ``cfg`` and those of the weighting function are read.
+
+    ``class_loss`` and ``mal_gamma`` are not configuration keys of this family: "vfl" is D-FINE, and
+    "mal" replaces the class term of every output set by :func:`matchability_loss` for a family that
+    trains as DEIM does. The entry of the last layer's class term is then called ``loss_mal``.
     """
 
-    def __init__(self, num_classes: int, cfg: dict[str, Any]) -> None:
+    def __init__(
+        self, num_classes: int, cfg: dict[str, Any], class_loss: str = "vfl", mal_gamma: float = MAL_GAMMA
+    ) -> None:
         super().__init__()
+        self.class_loss = validate.choice("class_loss", class_loss, CLASS_LOSSES)
+        self.mal_gamma = float(validate.positive("mal_gamma", mal_gamma))
         table_defaults = {key: NETWORK_DEFAULTS[key] for key in ("fdr_bins", "fdr_a", "fdr_c")}
         options = {**table_defaults, **CRITERION_DEFAULTS, **cfg}
         check_fdr(options)
@@ -237,7 +257,7 @@ class DfineCriterion(nn.Module):
         loss_dn = dn_terms.sum() + dn_ddf.sum()
         return {
             "loss": totals.sum() + loss_ddf + loss_dn,
-            "loss_vfl": terms[0, last].detach(),
+            f"loss_{self.class_loss}": terms[0, last].detach(),
             "loss_l1": terms[1, last].detach(),
             "loss_giou": terms[2, last].detach(),
             "loss_fgl": terms[3, last].detach(),
@@ -327,7 +347,10 @@ class DfineCriterion(nn.Module):
         where = (sets, pairs.image, pairs.query, gt_labels[pairs.gt])
         target = torch.zeros_like(logits).index_put(where, own_iou)
         positive = torch.zeros_like(logits, dtype=torch.bool).index_put(where, own_iou.new_ones((), dtype=torch.bool))
-        loss_cls = varifocal_loss(logits, target, positive).sum(dim=(1, 2, 3))
+        if self.class_loss == "mal":
+            loss_cls = matchability_loss(logits, target, positive, self.mal_gamma).sum(dim=(1, 2, 3))
+        else:
+            loss_cls = varifocal_loss(logits, target, positive).sum(dim=(1, 2, 3))
 
         matched = boxes[:, shared.image, shared.query]  # [S, P, 4]
         wanted = gt_corners[shared.gt]

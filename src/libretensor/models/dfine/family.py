@@ -16,17 +16,30 @@ from libretensor.models.registry import Family, register
 OPTIMISER_DEFAULTS: dict[str, Any] = {"backbone_lr_mult": 1.0}
 
 
-@register("dfine")
-def build(model_cfg: dict[str, Any], num_classes: int) -> Family:
-    """Build D-FINE from ``[model.params]``; the defaults give D-FINE-S."""
-    defaults = {**NETWORK_DEFAULTS, **CRITERION_DEFAULTS, **OPTIMISER_DEFAULTS, **AUG_DEFAULTS}
-    validate.known_keys("dfine", model_cfg, defaults)
+def resolve_params(
+    model_cfg: dict[str, Any], family: str = "dfine", more_defaults: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """``[model.params]`` over the defaults of every key, with the checks that no constructor makes.
+
+    Raises ``ValueError`` for a key that is neither one of this family nor one of ``more_defaults``,
+    the keys that a family built on this one adds and checks itself. The network and the criterion
+    check their own keys when they are built.
+    """
+    defaults = {**NETWORK_DEFAULTS, **CRITERION_DEFAULTS, **OPTIMISER_DEFAULTS, **AUG_DEFAULTS, **(more_defaults or {})}
+    validate.known_keys(family, model_cfg, defaults)
     cfg = {**defaults, **model_cfg}
     if validate.positive("backbone_lr_mult", cfg["backbone_lr_mult"]) != 1:
         raise ValueError(
             f"backbone_lr_mult must be 1.0 (a separate backbone rate is not supported), got {cfg['backbone_lr_mult']!r}"
         )
     validate_options(cfg)  # fail now: the trainer builds the transform later
+    return cfg
+
+
+@register("dfine")
+def build(model_cfg: dict[str, Any], num_classes: int) -> Family:
+    """Build D-FINE from ``[model.params]``; the defaults give D-FINE-S."""
+    cfg = resolve_params(model_cfg)
     return Family(
         model=DfineNet(num_classes, cfg),
         criterion=DfineCriterion(num_classes, cfg),
