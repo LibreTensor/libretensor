@@ -48,7 +48,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--checkpoint", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--tolerance", type=float, default=1e-3,
-                   help="fail if an output of onnxruntime and of PyTorch differs by more than this plus 1e-5 times "
+                   help="fail if an output of onnxruntime and of PyTorch differs by more than this plus 5e-5 times "
                         "the largest absolute value of that output (default %(default)s)")
     return parser
 

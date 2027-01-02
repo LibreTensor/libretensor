@@ -12,7 +12,9 @@ from torch import Tensor, nn
 from libretensor.inference import checkpoint_config
 from libretensor.training.checkpoint import load_checkpoint
 
-RELATIVE_TOLERANCE = 1e-5  # of the largest absolute value of an output: float32 rounding grows with the values
+# Of the largest absolute value of an output: float32 rounding grows with the values. Boxes of a briefly
+# trained detector at 640 pixels differed by up to 0.02 between float32 and float64 in PyTorch itself.
+RELATIVE_TOLERANCE = 5e-5
 
 
 def flatten_outputs(raw: Any) -> list[Tensor]:

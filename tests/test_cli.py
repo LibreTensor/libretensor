@@ -175,10 +175,10 @@ def _report(differences, largest):
 @pytest.mark.parametrize(
     "differences, largest, tolerance, failed",
     [
-        # Scores and boxes in pixels: the boxes may differ by 1e-3 + 1e-5 * 640 = 7.4e-3.
+        # Scores and boxes in pixels: the boxes may differ by 1e-3 + 5e-5 * 640 = 0.033.
         ([5e-5, 3.7e-3], [1.0, 640.0], 1e-3, []),
-        ([5e-5, 7.3e-3], [1.0, 640.0], 1e-3, []),
-        ([5e-5, 7.5e-3], [1.0, 640.0], 1e-3, [1]),
+        ([5e-5, 0.0329], [1.0, 640.0], 1e-3, []),
+        ([5e-5, 0.0331], [1.0, 640.0], 1e-3, [1]),
         ([5e-5, 0.5], [1.0, 640.0], 1e-3, [1]),
         # Every output has its own limit: what the boxes may differ by is too much for the scores.
         ([3.7e-3, 3.7e-3], [1.0, 640.0], 1e-3, [0]),
@@ -186,11 +186,11 @@ def _report(differences, largest):
         # Small values: the absolute part decides, as it did before there was a relative one.
         ([9e-4], [1.0], 1e-3, []),
         ([1.0e-3], [0.0], 1e-3, []),
-        ([1.02e-3], [1.0], 1e-3, [0]),
+        ([1.06e-3], [1.0], 1e-3, [0]),
         ([2e-3], [10.0], 1e-3, [0]),
         ([2e-3], [10.0], 0.01, []),
         ([1e-5], [0.05], 1e-6, [0]),
-        ([2e-7, 2e-6], [0.05, 0.05], 1e-6, [1]),
+        ([2e-7, 4e-6], [0.05, 0.05], 1e-6, [1]),
         # What is not a number fails, and an infinite value allows no more than a small one.
         ([float("nan"), 0.0], [1.0, 1.0], 1e-3, [0]),
         ([float("inf")], [float("inf")], 1e-3, [0]),
@@ -205,8 +205,8 @@ def test_parity_is_judged_per_output_relative_to_its_largest_value(differences, 
     for index, difference, allowed in failures:
         assert difference == differences[index] or math.isnan(difference)
         scale = largest[index] if math.isfinite(largest[index]) else 0.0
-        assert allowed == pytest.approx(tolerance + 1e-5 * scale, rel=1e-12)
-    assert export.RELATIVE_TOLERANCE == 1e-5
+        assert allowed == pytest.approx(tolerance + 5e-5 * scale, rel=1e-12)
+    assert export.RELATIVE_TOLERANCE == 5e-5
 
 
 def test_parity_of_a_report_without_values_per_output():
@@ -217,8 +217,8 @@ def test_parity_of_a_report_without_values_per_output():
 @pytest.mark.parametrize(
     "differences, options, code",
     [([5e-5, 3.7e-3], [], 0), ([5e-5, 0.5], [], 1), ([3.7e-3, 3.7e-3], [], 1),
-     ([3.7e-3, 3.7e-3], ["--tolerance", "0.01"], 0), ([5e-5, 3.7e-3], ["--tolerance", "1e-5"], 1),
-     ([5e-5, 3.7e-3], ["--tolerance", "1e-4"], 0)],
+     ([3.7e-3, 3.7e-3], ["--tolerance", "0.01"], 0), ([5e-5, 0.0325], ["--tolerance", "1e-5"], 1),
+     ([5e-5, 0.0325], [], 0)],
 )
 def test_export_exit_code_follows_the_tolerance_of_every_output(monkeypatch, capsys, differences, options, code):
     monkeypatch.setattr("libretensor.export.export_onnx", lambda *_: _report(differences, [1.0, 640.0]))
@@ -232,8 +232,8 @@ def test_export_failure_names_the_outputs_and_their_tolerances(monkeypatch, caps
     monkeypatch.setattr("libretensor.export.export_onnx", lambda *_: _report([5e-5, 0.5], [1.0, 640.0]))
     assert main(["export-onnx", "--checkpoint", "x.pt", "--out", "x.onnx"]) == 1
     message = capsys.readouterr().err
-    assert "max_abs_diff 0.5 exceeds the tolerance 0.001 + 1e-05 * the largest value of an output" in message
-    assert "output_1 differs by 0.5 (tolerance 0.0074)" in message and "output_0" not in message
+    assert "max_abs_diff 0.5 exceeds the tolerance 0.001 + 5e-05 * the largest value of an output" in message
+    assert "output_1 differs by 0.5 (tolerance 0.033)" in message and "output_0" not in message
     assert "do not use x.onnx" in message
 
 
@@ -241,4 +241,4 @@ def test_export_help_states_the_rule(capsys):
     with pytest.raises(SystemExit):
         main(["export-onnx", "--help"])
     text = " ".join(capsys.readouterr().out.split())
-    assert "1e-5 times the largest absolute value of that output (default 0.001)" in text
+    assert "5e-5 times the largest absolute value of that output (default 0.001)" in text
