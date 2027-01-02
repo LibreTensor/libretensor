@@ -47,6 +47,11 @@ Replace `yolox` with `rtmdet` or `rtdetrv2` for the other models. The configs us
 `device = "cuda"`; add `--device cpu` to run without a GPU (slow). Training
 prints its progress to stderr and writes `log.jsonl` to the run directory.
 
+A run interrupted after its first epoch continues from its last completed
+epoch when the same command is given `--resume`; the epoch that was interrupted
+is repeated. The config, the images and the use of mixed precision must be
+those of the run.
+
 `configs/yolox_s_coco.toml`, `configs/rtmdet_tiny_coco.toml` and
 `configs/rtdetrv2_s_coco.toml` are full-COCO recipes that follow the papers
 where the papers are specific. They have not been trained yet.
@@ -74,7 +79,7 @@ All models train from random initialisation, and the evidence so far is thin:
 Nobody has reproduced the accuracy reported in the papers with this code, so
 do not assume it. There are no benchmark numbers and no released weights.
 
-Known gaps: single GPU only, no resume, fixed input size during training.
+Known gaps: single GPU only, fixed input size during training.
 The ONNX export is experimental: for YOLOX and RTMDet it contains the network
 without box decoding and NMS; for RT-DETRv2, which needs no NMS, it contains
 class logits and boxes in input pixels. The order of its queries carries no
