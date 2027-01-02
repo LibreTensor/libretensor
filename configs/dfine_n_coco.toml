@@ -1,0 +1,93 @@
+# D-FINE (arXiv 2410.13842), size N, on full COCO. Not trained yet: no accuracy is claimed.
+# Size N is not in the paper: it is a smaller model of the same family with two feature levels,
+# so the batch size, the learning rate and the number of epochs are our own choice.
+#
+# Deviations from the paper:
+# - no pretrained backbone, and therefore one learning rate for the whole model: the paper
+#   pretrains its backbones on ImageNet and trains them at a lower rate than the other layers.
+# Not printed in the paper, and our own choice here: letterbox resize with grey padding and mean /
+# standard-deviation normalisation; the parameters of the augmentations; a warm-up of 500 steps and
+# a constant rate after it; gradient clipping at norm 0.1; no weight decay on biases and
+# normalisation parameters; the ramp of the weight average; nothing is frozen; mixed precision is
+# off. If training diverges or the first epochs are unstable, try a warm-up of 2000 steps.
+#
+# Batch size 128 did not fit in 32 GB of GPU memory in a short test (whole card, without mixed
+# precision); 64 used about 26.9 GB.
+#
+# Expects COCO in data/coco/ (annotations/, train2017/, val2017/); run from the
+# repository root.
+
+[data]
+train_ann = "data/coco/annotations/instances_train2017.json"
+train_images = "data/coco/train2017"
+val_ann = "data/coco/annotations/instances_val2017.json"
+val_images = "data/coco/val2017"
+input_size = [640, 640]        # [height, width], multiples of 32
+workers = 8
+
+[model]
+family = "dfine"
+
+[model.params]
+backbone = "b0"                # HGNetv2-B0; "b0", "b2", "b4" or "b5"
+scalar_affine = true           # a learnable scale and shift after every ReLU of the backbone
+feature_levels = 2             # strides 16 and 32
+encoder_dim = 128
+encoder_ffn_dim = 512
+hidden_dim = 128               # decoder width
+ffn_dim = 512
+num_heads = 8
+gelan_dim = 21                 # inner width of the fusion blocks
+gelan_depth = 2
+num_decoder_layers = 3
+num_queries = 300
+sampling_points = [6, 6]      # per attention head and feature level, finest level first
+sampling = "bilinear"          # "discrete" exports without a grid-sampling operator
+fdr_bins = 32                  # an edge distribution has fdr_bins + 1 bins
+fdr_a = 0.5                    # the outermost bins move an edge by 2 * fdr_a box sizes
+fdr_c = 0.25                   # curvature of the bin positions
+distill_temperature = 5.0
+dn_queries = 200               # denoising queries of the image with the most objects; 0 = off
+dn_label_noise = 0.5           # a label is redrawn with half this probability
+dn_box_noise = 1.0
+cost_class = 2.0               # weights of the matching cost
+cost_l1 = 5.0
+cost_giou = 2.0
+loss_class = 1.0               # weights of the loss
+loss_l1 = 5.0
+loss_giou = 2.0
+loss_fgl = 0.15                # fine-grained localisation loss on the edge distributions
+loss_ddf = 1.5                 # distillation of the last layer's distributions into the others
+backbone_lr_mult = 1.0         # the only supported value
+photometric = true
+zoom_out = true
+zoom_out_max = 4.0
+iou_crop = true
+flip_prob = 0.5
+final_epochs = 4               # last epochs: flip and letterbox only
+
+[optim]
+optimizer = "adamw"
+lr = 4e-4                      # rule: 2e-4 * batch_size / 32; change both together
+batch_size = 64
+momentum = 0.9                 # AdamW beta1
+weight_decay = 1e-4
+epochs = 152
+warmup_steps = 500
+schedule = "constant"
+grad_clip = 0.1
+amp = false                    # mixed precision is untested for this model
+ema = true
+ema_decay = 0.9999
+
+[eval]
+score_thr = 0.001
+nms_iou = 0.65                 # ignored: this model needs no NMS
+max_det = 300                  # the AP can differ from that with 100; state the value with a result
+
+[runtime]
+seed = 0
+device = "cuda"
+log_interval = 50
+eval_interval = 4
+output_dir = "runs/dfine_n_coco"

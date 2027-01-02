@@ -1,0 +1,74 @@
+# Smoke test: overfit a small D-FINE on 256 images of val2017 and evaluate on the same
+# images. The resulting AP says nothing about generalisation. Measured on an RTX 5090:
+# AP 0.569, AP50 0.722, AP75 0.640 after 300 epochs, still rising, in 8 min 11 s.
+#
+# The model is D-FINE (arXiv 2410.13842), size S, at half the width on the full HGNetv2-B0
+# backbone. Unlike in the paper, the backbone is not pretrained, the whole model has one learning
+# rate, the input size is fixed and horizontal flip is the only augmentation.
+#
+# Expects data/coco/annotations/instances_val2017.json and data/coco/val2017/.
+# To recreate the subset file:
+#   python -m libretensor make-subset --ann data/coco/annotations/instances_val2017.json \
+#       --count 256 --seed 0 --out configs/subsets/val2017_seed0_n256.json
+
+[data]
+train_ann = "data/coco/annotations/instances_val2017.json"
+train_images = "data/coco/val2017"
+train_subset = "configs/subsets/val2017_seed0_n256.json"
+val_ann = "data/coco/annotations/instances_val2017.json"    # deliberately the training images
+val_images = "data/coco/val2017"
+val_subset = "configs/subsets/val2017_seed0_n256.json"
+input_size = [320, 320]
+workers = 4
+
+[model]
+family = "dfine"
+
+[model.params]
+backbone = "b0"
+scalar_affine = true
+feature_levels = 3
+encoder_dim = 128
+encoder_ffn_dim = 512
+hidden_dim = 128
+ffn_dim = 512
+num_heads = 8
+gelan_dim = 32
+gelan_depth = 1
+num_decoder_layers = 3
+num_queries = 100
+dn_queries = 100
+photometric = false            # augmentation is horizontal flip + letterbox only
+zoom_out = false
+iou_crop = false
+flip_prob = 0.5
+final_epochs = 0               # no phase switch
+
+[optim]
+optimizer = "adamw"
+lr = 2e-4                      # 2x the rule 2e-4 * batch_size / 32
+batch_size = 16
+momentum = 0.9                 # AdamW beta1
+weight_decay = 1e-4
+epochs = 300
+warmup_epochs = 5
+schedule = "cosine"
+min_lr_ratio = 0.05
+flat_epochs = 0
+final_constant_epochs = 0
+grad_clip = 0.1
+amp = false
+ema = true
+ema_decay = 0.9999
+
+[eval]
+score_thr = 0.001
+nms_iou = 0.65                 # ignored: this model needs no NMS
+max_det = 100
+
+[runtime]
+seed = 0
+device = "cuda"
+log_interval = 10
+eval_interval = 20
+output_dir = "runs/dfine_smoke_overfit"

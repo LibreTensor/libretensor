@@ -389,7 +389,7 @@ def test_duration_covers_every_part_of_the_run(toy_config_file, coco_dirs, monke
     assert 1000 < read_checkpoint(out_dir / "last.pt")["train_state"]["elapsed_s"] < 2000
 
 
-@pytest.mark.parametrize("name", ["yolox", "rtmdet", "rtdetrv2"])
+@pytest.mark.parametrize("name", ["yolox", "rtmdet", "rtdetrv2", "dfine"])
 def test_model_families_resume_to_the_same_weights(coco_dirs, monkeypatch, name, workers=2):
     cfg = load_config(Path(__file__).resolve().parents[1] / "configs" / f"{name}_smoke_overfit.toml")
     data = dataclasses.replace(
